@@ -1,0 +1,120 @@
+# Vertex AI Deferred tier for `google-ai`: compatibility report and design notes
+
+Branch `feature/vertex-deferred`, target `v1.1.0`. Written 2026-12-07 against Project Σ 1.5.0 (`a5b37f9`, extension API `'2.12'`) and Google's documentation as last updated 2026-12-03/05. Every Σ claim below names the file it comes from; every Google claim names the page. Anything not confirmed by a document or by running code is marked **unverified**.
+
+Sources:
+
+- **[DT]** Deferred tier page: `docs.cloud.google.com/gemini-enterprise-agent-platform/models/deferred-tier` (updated 2026-12-05)
+- **[REF]** Interactions API reference: `…/reference/models/interactions-api` (updated 2026-12-03)
+- **[DG]** Interactions API developer guide: `…/models/capabilities/interactions/developer-guide` (updated 2026-12-05)
+- **[SDK]** `@google/genai` 3.7.0 (npm, 2026-12-07): `dist/genai.d.ts`, `dist/node/index.mjs`
+- The Reddit thread in the brief (`r/SillyTavernAI/s/cEFJBhdCjw`) could not be read: the fetcher is refused by reddit.com. Nothing here relies on it.
+
+## 1. Feasibility verdict
+
+Feasible as a native connection kind, with two real constraints:
+
+1. **Σ's non-streaming path has a 5-minute ceiling.** `chatTimeoutMs: 300000` in `server/llm/service.js` (DEFAULT_CFG, line 19) wraps every `adapter.chat`. Google targets 24 hours [DT]. Non-streaming callers (`/api/llm/chat`, `ctx.llm.chat` from other extensions) get the reply only when the queue is short; otherwise Σ aborts, and the extension cancels (or keeps, per setting) the request.
+2. **Σ's streaming path has no ceiling, only an inactivity window.** `streamFirstMs: 300000` until the first event, then `streamIdleMs: 120000` between events (`service.js` lines 20-21, armed per event at lines 173-182). The adapter therefore sends an event at once and an empty event (`{}`) at least every 45 s while Google works. An empty event fits `LlmStreamEvent` (every field optional, `docs/extensions.d.ts` `LlmStreamEvent`); the chat route writes it as a `chunk` (`server/llm/reply-tail.js` `pipe`, lines 73-84) and the conversation page ignores a chunk with no `text`/`reasoning`/`done` (`app/modules/chats/index.js` ~5104-5115). The chat, Chat Assistant and Creator routes all stream through `chatStream`, so all three wait as long as Google takes. **Relying on `{}` resetting the idle clock is behaviour, not a documented promise**; if core ever filters empty events, long queues would time out after 120 s.
+
+## 2. Phase 1 findings
+
+| Question | Finding | Source |
+|---|---|---|
+| Does Σ's adapter architecture support long-running async generation? | Yes for streaming (inactivity window only, see §1); no for non-streaming (300 s ceiling). An adapter can run its own loop inside `chat`/`chatStream`. | `server/llm/service.js` 18-28, 130-211 |
+| Timeouts | Non-stream 300 s total; stream 300 s to first event, 120 s between events; Test 15 s; Check 60 s. Retries: up to 2, stream only before its first event, only `retryable` errors. | `service.js` 18-28, 203, 215-226 |
+| Cancellation | A Stop and a dropped tab look the same: the response's close aborts the generation signal. | `server/llm/reply-tail.js` 64-69, `server/lib/request-guard.js` `closeSignal` |
+| Client disconnect / reconnect | Σ has no "re-attach to a running generation" door: a closed tab ends the route. The extension adds its own: a request identical to one still in flight joins it instead of queueing a second (see §4). | as above |
+| Deferred auth | OAuth bearer (ADC / gcloud token) on `POST /v1/projects/{p}/locations/global/interactions` [DT]. Express-mode API key via `x-goog-api-key` [DG]; DG's REST sample keeps the project path, while the SDK with a key and no project posts to `https://aiplatform.googleapis.com/v1beta1/interactions` [SDK `ApiClient` ctor, `getGoogleGenAIAPIVersion`]. **Whether Express keys are accepted for `service_tier: deferred` is not stated anywhere: unverified.** | [DT], [DG], [SDK] |
+| Endpoint | `global` only; a regional or `us`/`eu` endpoint answers 400 [DT "Supported models and locations"]. | [DT] |
+| Required flags | `service_tier: "deferred"`, `background: true`, `store: true`; omit `stream` on create [DT "Create a deferred model call"]. `store=false` answers 400 [DT "Security and compliance controls"]. | [DT] |
+| Models | gemini-4-neon/-hydrogen/-carbon/-argon, gemini-3.8/3.7/3.6/3.5-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-3.1-pro-preview; Cyber variants by allowlist. | [DT] |
+| Thinking | `generation_config.thinking_level` (minimal/low/medium/high) and `thinking_summaries` (auto/none) [REF]. Thought summaries arrive as `thought` steps (`summary: TextContent[]`) and `step.delta` of type `thought_summary` [REF], [SDK `ThoughtStep`, `ThoughtSummaryDelta`]. No token budget (Gemini 2.x style) exists here. | [REF], [SDK] |
+| Sampling | temperature, top_p, seed, stop_sequences, max_output_tokens [REF]. **No top_k, presence or frequency penalty** in the Interactions `generation_config` [REF], [SDK `GenerationConfig_2`]. | [REF], [SDK] |
+| JSON mode | Vertex [REF]'s `response_format` lists only a video format; the SDK has `TextResponseFormat_2` (`mime_type`, `schema`). Not claimed (`capabilities.json: false`). | [REF], [SDK] |
+| Safety settings | Absent from [REF]; present as `safety_settings: [{ type, threshold }]` on create in [SDK]. Sent when the extension's Safety setting asks for it; **effect on Vertex unverified.** | [REF], [SDK] |
+| Context caching | Implicit caching only; discounts stack with the deferred discount; cached prefixes may expire during long queue waits [DT "Chain multi-turn", "Pricing"]. No explicit `cached_content` field in [REF]. Usage reports `total_cached_tokens`. | [DT], [REF] |
+| Streaming | Only once `in_progress`: `GET …/interactions/{id}?stream=true`, resumable with `last_event_id` [DT "Optional: Stream output"], [REF "Retrieving an interaction"]. `interaction.completed` carries the interaction "with empty outputs" [REF `InteractionCompletedEvent`], so text comes from deltas or a final poll. | [DT], [REF] |
+| Statuses | `queued`, `in_progress` (not final); `completed`, `incomplete`, `requires_action`, `requires_continuation`, `failed`, `cancelled` (final). No `expired` status: a turn past 24 h is `failed` [DT status table]. The SDK also knows `budget_exceeded` and `idle` [SDK `InteractionStatus_2`], undocumented for Vertex. | [DT], [SDK] |
+| Cancel | `POST …/interactions/{id}/cancel`; only `queued`/`in_progress`, else 409 [DT]. Queued cancel is not billed; in-progress cancel bills started calls [DT "Pricing"]. | [DT] |
+| Feature parity with generateContent | No: no top_k/penalties, no documented JSON mode or safety settings on Vertex, no thinking budget, global-only, mandatory 7-day storage, no CMEK/data residency [DT "Security"]. | [DT], [REF] |
+
+## 3. What was built
+
+- **`server/deferred.js`** (new): request building (`toInteraction`, `deferredBody`, `deferredParams`, `thinkingLevel`), answer reading (`readOutput`, `deferredUsage`, `failureText`) and the runner (`createDeferredRunner`): create → poll with doubling back-off → stream once running → settle; cancel; the in-flight registry.
+- **`server/index.js`**: third kind `vertex-deferred` ("Google Vertex AI (Deferred)") reusing `vertexAuth`/`mintToken` (credentials JSON, refresh), `toContents` (conversation shaping, Gemma handling, picture parts), `translateParams`, the Braille clean-up and the error kit. The two existing kinds gain widened usage only.
+- **`client/index.js`**: a "Vertex AI Deferred" settings group (first poll, longest poll, Stop behaviour, queue notes, live streaming).
+- **`manifest.json`**: version 1.1.0, five new settings with defaults.
+- **Tests**: `test/google-ai.test.mjs` (29 tests, fake Google over HTTP, Σ's real kit modules) and `test/e2e.test.mjs` (7 tests, a real headless Σ via `tools/extension-kit` `startSigma`, plus `lintExtension`). `npm test` runs both.
+
+### States
+
+| Google status | What Σ gets |
+|---|---|
+| (create) | `{}` at once; a Thinking-fold line "queued at Google (interaction id)" when notes are on |
+| `queued` | polls at the first interval, doubling to the longest; `{}` after each poll |
+| `in_progress` | "running" line; live `thought_summary` → reasoning and `text` → text deltas over SSE, `{}` every 45 s of silence; falls back to polling if the stream is refused or drops three times |
+| `completed` | remaining text/reasoning (never what already streamed), `done` with `finishReason: 'stop'` and usage |
+| `incomplete`, `requires_continuation` | the partial text, `finishReason: 'length'` (continuation is not requested: it would bill another turn) |
+| `failed` | error with Google's `errors[]`/`error` message, "(a failed turn is not billed)" [DT "Pricing"] |
+| `cancelled` (not by us) | error |
+| `requires_action`, unknown | error (no tools are declared, so a tool step is unexpected) |
+| poll 404 | error: deleted or past 7-day retention |
+
+## 4. Architectural decisions
+
+1. **Never another tier.** Every create body sets `service_tier: 'deferred'`, `background: true`, `store: true` (`deferredBody`). The create answer must echo `service_tier: "deferred"` ([DT] shows it does); anything else, including a missing field, cancels the turn while it is still queued (free) and fails the reply. There is no code path from this kind to `generateContent`. Google separately guarantees no spill-over [DT "No fallback to standard rates"]. *Risk:* if Google stops echoing `service_tier` on create, every request fails loudly until the check is relaxed; that is the intended direction of failure.
+2. **Duplicate prevention.** A request is fingerprinted (SHA-256 of connection id + collection URL + exact body). While a turn for that fingerprint is in flight (or kept after a Stop), an identical request joins it. The registry entry exists before the create is answered, so two simultaneous identical requests make one create. A finished turn leaves the registry once delivered, so a deliberate Regenerate of the same prompt queues a new turn.
+3. **No automatic resend of an ambiguous create.** A create that fails on the network or times out (60 s) is a non-retryable error saying it may or may not have been queued; Σ's own retry (`service.js` 147-149, 203) therefore never double-queues. A 429 stays retryable (nothing was created).
+4. **Stop.** The create always runs to its answer (its own 60 s signal), so a Stop pressed during it still yields an id to cancel. On abort, policy `cancel` (default) cancels at Google unless another identical request is still attached; policy `keep` leaves it running for a later identical request. Polling errors (auth, network after 5 tries) do **not** cancel: the message says the turn is still at Google and that sending the same request picks it up.
+5. **Auth refresh.** Every create/poll/stream/cancel call resolves credentials afresh (`vertexAuth` → `mintToken`, cached until a minute before expiry), so a credentials JSON keeps working through a multi-hour wait (tested: each poll carried a new token). A pasted `ya29.` token cannot be refreshed; after ~1 h the poll fails with an auth error, without cancelling.
+6. **Test and Check.** Σ's Test is a real 1-token call with a 15 s ceiling (`service.js` `testProfile`, 215-226). For this kind an `llm.request` filter marks `purpose: 'test'` requests (one key, a STOPGAP that relies on the request object reaching the adapter unchanged); the adapter then answers Test with a free `GET …/interactions?page_size=1` and refuses Check with a reason instead of queueing billable calls.
+7. **Location.** Forced to `global` regardless of the Vertex location setting [DT]. A custom Base URL is used as the collection root (`…/locations/global` level) for proxies and tests.
+8. **Full history each turn, no `previous_interaction_id` chaining.** Σ edits, swipes and branches history freely; chaining would tie a chat to Google-side state that expires in 7 days. Implicit caching still applies to the repeated prefix.
+
+## 5. Phase 3: usage for a future Prompt Ledger
+
+Σ stores whatever usage object the adapter returns, unfiltered, on the message (`server/db/chats-store.js` `setUsage`, ~830-835) and in `swipe_info[i].extra` per alternate (`GENERATION_KEYS`, ~506). Its UI reads only `completion_tokens` (the meta chip, `app/modules/chats/index.js` ~3844) and `total_tokens` (session total, ~3283-3287). So extra keys are backward compatible.
+
+All three kinds now return:
+
+| Key | Deferred kind (Interactions `usage`) | AI Studio / Vertex (`usageMetadata`) |
+|---|---|---|
+| `prompt_tokens` (unchanged) | `total_input_tokens` | `promptTokenCount` |
+| `completion_tokens` (unchanged, includes thinking) | `total_output_tokens + total_thought_tokens` | `candidatesTokenCount + thoughtsTokenCount` |
+| `total_tokens` (unchanged) | `total_tokens` | `totalTokenCount` |
+| `input_tokens` | `total_input_tokens` | `promptTokenCount` |
+| `output_tokens` (excludes thinking) | `total_output_tokens` | `candidatesTokenCount` |
+| `cached_input_tokens` | `total_cached_tokens` | `cachedContentTokenCount` |
+| `thinking_tokens` | `total_thought_tokens` | `thoughtsTokenCount` |
+| `tool_use_tokens` | `total_tool_use_tokens` (only when non-zero) | — |
+| `service_tier` | the interaction's `service_tier` (`deferred`) | from Vertex `trafficType` (`ON_DEMAND`→`standard`, `…_PRIORITY`→`priority`, `…_FLEX`→`flex`, `…_OFFPEAK`→`offpeak`, `PROVISIONED_THROUGHPUT`→`provisioned`) when present |
+| `traffic_type` | — | raw `trafficType` when present |
+
+Limitations a Prompt Ledger must know:
+
+- **Cached tokens are part of input**, as both APIs describe them ("the cached part of the prompt" [REF `Usage`]). Billable fresh input = `input_tokens - cached_input_tokens`.
+- **`trafficType` is optional** ("Output only" in [SDK] `usageMetadata`); whether AI Studio fills it is not verified. A reply without it carries no `service_tier`, and a ledger should read that as "not reported", not "standard".
+- **Prices are not in the usage.** The 50% discount and the cached-token rate stack [DT "Discount stacking"]; a ledger needs its own price table per model and tier.
+- **Cancelled-while-running turns are billed but leave no reply**, so Σ stores no usage for them (the route stores nothing without text). Failed turns are not billed [DT].
+- **Usage of a non-stream call** goes only to the caller (`ctx.llm.chat` answer), never to a message.
+- Chat-level aggregation would need either core to sum `extra.usage` or an extension reading chats through `ctx.stores.chats`; Σ has no usage event to subscribe to.
+
+## 6. Validation done
+
+- `node --test test/google-ai.test.mjs`: 29/29 pass, three consecutive runs. Covers: body flags and mapping; thinking levels; usage; output parsing; non-stream poll back-off and cap; streaming with notes and deltas without duplication; stream refused → poll; dropped stream resumed via `last_event_id`; heartbeats during a silent stream; Stop while queued, while running, and during create → cancel; `keep` → no cancel and a later identical request joins; concurrent identical requests → one create; a Stop not cancelling a turn another request waits on; tier not confirmed (`standard`, missing) → cancel + error; `failed` (both error shapes), `requires_action`, unknown, `incomplete`, `requires_continuation`, cancelled elsewhere, 404; poll network retries and the no-cancel failure; create network failure non-retryable, 429 retryable with Retry-After, 400 hint; three kinds registered; global endpoint despite a regional setting; express key header and both URL forms; credentials-JSON token refresh across polls; Test/Check queue nothing; model list; Braille clean-up; AI Studio and Vertex regression with widened usage; an audit that every deferred create in the run carried the deferred flags and no deferred call hit `generateContent`.
+- `node --test test/e2e.test.mjs`: 7/7 pass, two consecutive runs, in a real headless Σ 1.5.0: kit lint clean; kinds listed; connection saved; Test passes with no create; a chat generate streams, stores text, reasoning and the widened usage on the message; Stop mid-queue cancels at Google; `/api/llm/chat` (non-stream service path) returns content and usage; a failed turn reaches the chat as an error and stores nothing.
+- `check-native-ui.mjs`: 0 problems.
+- **No live call to Google was made** (billable; needs your approval). The fake's shapes come from the documents above, not from captured answers.
+
+## 7. Remaining issues and what a live test should settle
+
+1. **Express-mode keys with the Deferred tier** (unverified, §2). Live test: one tiny request with an Express key, with and without a project set.
+2. **Safety settings on Vertex Interactions** (unverified). Live test: does a create with `safety_settings` answer 200, and does `off` change refusals?
+3. **`service_tier` echo on create** (documented, not observed). If absent live, decision 1 needs revisiting with you, not silently relaxed.
+4. **`Api-Revision: 2026-05-20`** is pinned because [REF]'s examples send it and its shapes are what the parser reads; [DT]'s samples send none. A live answer confirms both shapes match.
+5. **Σ restart loses the in-flight registry**; kept or running turns finish at Google and are billed but can't be joined after a restart. Persisting the registry (ids + fingerprints) in the extension's storage is a follow-up.
+6. **Heartbeat reliance** on undocumented empty-event behaviour (§1). Worth a request to Reaper for a documented keep-alive or a per-adapter timeout override, using the `sigma-reaper-requests` template.
+7. **Non-streaming callers** time out at 5 min (Σ's ceiling, not ours). An extension that needs deferred batch work would want a job-style door (`ctx.jobs`) rather than `ctx.llm.chat`.
+8. **Model context sizes** are not on the Deferred page, so the model list carries none.
+9. **`paramTable` is not shown to the UI** (`server/llm/registry.js` `listKinds`, 20-29 sends `capabilities` only), so the connection editor still offers Top K etc. for this kind; they are dropped with a debug line (`server/llm/params.js` `translateParams`).

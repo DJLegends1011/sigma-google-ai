@@ -1,10 +1,17 @@
-// Google Gemini, the server half: the generateContent API as two kinds of connection, translated to
-// and from the app's neutral vocabulary:
+// Google Gemini, the server half: three kinds of connection, translated to and from the app's neutral
+// vocabulary:
 //   1. "gemini" -> Google AI Studio (https://generativelanguage.googleapis.com/v1beta), an AI Studio API key
 //   2. "vertex" -> Google Vertex AI (aiplatform.googleapis.com), an express-mode API key, an OAuth access
 //      token (ya29.), or a pasted service-account / gcloud application-default credentials JSON
+//   3. "vertex-deferred" -> Vertex AI's Deferred tier (half price, queued) over the Interactions API, with
+//      the same credentials as "vertex"; see deferred.js
+// 1 and 2 speak generateContent; 3 speaks interactions.create / get / cancel.
 
 import { createSign } from 'node:crypto';
+import {
+    DEFERRED_KIND, DEFERRED_HOST, DEFERRED_MODELS, API_REVISION, POLL_DEFAULTS, POLL_LIMITS,
+    createDeferredRunner, deferredBody, deferredParams,
+} from './deferred.js';
 
 const STUDIO_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 // express mode: an API key and no project
@@ -53,7 +60,13 @@ const VERTEX_CATALOG = [
     { id: 'gemini-2.0-flash', contextLength: 1048576, vision: true },
     { id: 'gemini-2.0-flash-lite', contextLength: 1048576, vision: true },
 ];
-const DEFAULTS = { safety: 'off', brailleSpaces: 'argon', vertexProject: '', vertexLocation: 'global' };
+const DEFAULTS = {
+    safety: 'off', brailleSpaces: 'argon', vertexProject: '', vertexLocation: 'global',
+    deferredPollSeconds: POLL_DEFAULTS.firstMs / 1000, deferredPollMaxSeconds: POLL_DEFAULTS.maxMs / 1000,
+    deferredOnStop: 'cancel', deferredNotes: 'on', deferredStream: 'on',
+};
+// the key an llm.request filter puts on a Test call of the deferred kind (see the hook below)
+const PROBE_KEY = '_googleAiDeferredProbe';
 const ARGON_OR_NEWER = /argon|gemini-[3-9]/i;
 
 export function register(router, ctx) {
@@ -67,8 +80,18 @@ export function register(router, ctx) {
             lastDb = facts.db;
             if (facts.profileId) dbByProfile.set(facts.profileId, facts.db);
         }
-        return req;
+        return markProbe(req, facts);
     });
+
+    // STOPGAP: an adapter is not told why it is called. Settings > AI's Test and Check (purpose 'test')
+    // must not queue a billable Deferred turn Sigma will give up on after 15 s, so the request filter marks
+    // them with one key, which reaches the adapter unchanged (server/llm/service.js buildRequest, withImages).
+    // Undocumented; kept to this helper and readProbe.
+    function markProbe(req, facts) {
+        if (facts?.purpose !== 'test' || facts?.profileKind !== DEFERRED_KIND || !req || typeof req !== 'object') return req;
+        return { ...req, [PROBE_KEY]: true };
+    }
+    const readProbe = (req) => req?.[PROBE_KEY] === true;
 
     function accountSettings(profile) {
         const db = (profile?.id && dbByProfile.get(profile.id)) || lastDb;
@@ -79,6 +102,11 @@ export function register(router, ctx) {
                 brailleSpaces: String(ctx.setting(db, 'brailleSpaces') || DEFAULTS.brailleSpaces),
                 vertexProject: String(ctx.setting(db, 'vertexProject') || '').trim(),
                 vertexLocation: String(ctx.setting(db, 'vertexLocation') || '').trim() || DEFAULTS.vertexLocation,
+                deferredPollSeconds: ctx.setting(db, 'deferredPollSeconds'),
+                deferredPollMaxSeconds: ctx.setting(db, 'deferredPollMaxSeconds'),
+                deferredOnStop: String(ctx.setting(db, 'deferredOnStop') || DEFAULTS.deferredOnStop),
+                deferredNotes: String(ctx.setting(db, 'deferredNotes') || DEFAULTS.deferredNotes),
+                deferredStream: String(ctx.setting(db, 'deferredStream') || DEFAULTS.deferredStream),
             };
         } catch {
             return { ...DEFAULTS };
@@ -262,10 +290,24 @@ export function register(router, ctx) {
 
     // ---- replies ----
 
+    // prompt/completion/total as before (completion counts thinking); each figure on its own too, for a
+    // ledger. Vertex names the tier that served the call in trafficType (SDK TrafficType).
+    const TIERS = { ON_DEMAND: 'standard', ON_DEMAND_PRIORITY: 'priority', ON_DEMAND_FLEX: 'flex', ON_DEMAND_OFFPEAK: 'offpeak', PROVISIONED_THROUGHPUT: 'provisioned' };
     const usageOf = (u) => {
         const prompt = u.promptTokenCount || 0;
-        const completion = (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0);
-        return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: u.totalTokenCount || prompt + completion };
+        const output = u.candidatesTokenCount || 0;
+        const thinking = u.thoughtsTokenCount || 0;
+        const completion = output + thinking;
+        return {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: u.totalTokenCount || prompt + completion,
+            input_tokens: prompt,
+            output_tokens: output,
+            cached_input_tokens: u.cachedContentTokenCount || 0,
+            thinking_tokens: thinking,
+            ...(u.trafficType ? { traffic_type: String(u.trafficType), ...(TIERS[u.trafficType] ? { service_tier: TIERS[u.trafficType] } : {}) } : {}),
+        };
     };
     const finishOf = (reason) => (reason ? FINISH[reason] || String(reason).toLowerCase() : null);
     const blocked = (data) => {
@@ -410,4 +452,110 @@ export function register(router, ctx) {
 
     ctx.llm.registerAdapter(makeAdapter('gemini', 'Google AI Studio (Gemini API)', STUDIO_BASE, studio));
     ctx.llm.registerAdapter(makeAdapter('vertex', 'Google Vertex AI', VERTEX_BASE, vertex));
+
+    // ---- Vertex AI Deferred tier ----
+
+    // the tier is served on the global endpoint only; another region answers 400 (deferred-tier page),
+    // so the Vertex location setting is not used here
+    function deferredRoot(profile, auth) {
+        const raw = String(profile.base_url || '').trim().replace(/\/+$/, '');
+        if (raw && raw !== DEFERRED_HOST && raw !== VERTEX_BASE && raw !== STUDIO_BASE) return raw;
+        const project = accountSettings(profile).vertexProject || auth.project;
+        if (project) return `${DEFERRED_HOST}/v1/projects/${encodeURIComponent(project)}/locations/global`;
+        // an express-mode key without a project: the route @google/genai takes for one (v1beta1, no project)
+        if (auth.key) return `${DEFERRED_HOST}/v1beta1`;
+        throw new LlmError('bad_request', 'Vertex AI Deferred with an access token needs a project: set one in Settings > Extensions > Google Gemini');
+    }
+
+    const deferredDoor = {
+        async endpoint(profile, path, signal) {
+            const auth = await vertexAuth(profile, signal);
+            const headers = { 'content-type': 'application/json', 'api-revision': API_REVISION };
+            if (auth.key) headers['x-goog-api-key'] = auth.key;
+            else headers.authorization = `Bearer ${auth.token}`;
+            if (auth.userProject) headers['x-goog-user-project'] = auth.userProject;
+            return { url: `${deferredRoot(profile, auth)}${path}`, headers };
+        },
+    };
+
+    const seconds = (v, fallback) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? n * 1000 : fallback;
+    };
+    const clampPoll = (ms) => Math.min(Math.max(ms, POLL_LIMITS.minMs), POLL_LIMITS.maxMs);
+    function deferredOptions(profile) {
+        const s = accountSettings(profile);
+        const firstMs = clampPoll(seconds(s.deferredPollSeconds, POLL_DEFAULTS.firstMs));
+        return {
+            firstMs,
+            maxMs: Math.max(firstMs, clampPoll(seconds(s.deferredPollMaxSeconds, POLL_DEFAULTS.maxMs))),
+            onStop: s.deferredOnStop === 'keep' ? 'keep' : 'cancel',
+            notes: s.deferredNotes !== 'off',
+            stream: s.deferredStream !== 'off',
+        };
+    }
+
+    const runner = createDeferredRunner({
+        kit: ctx.llm.kit,
+        endpoint: (profile, path, signal) => deferredDoor.endpoint(profile, path, signal),
+        options: deferredOptions,
+        log: (line) => console.log(`[google-ai] deferred: ${line}`),
+    });
+
+    function prepareDeferred(profile, req) {
+        const model = modelId(req.model || profile.model);
+        if (!model) throw new LlmError('bad_request', 'the connection names no model');
+        const generationConfig = translateParams(req.params || {}, deferredParams(model, levelFor), {}, { debug: req.debug });
+        const body = deferredBody({ model, shaped: toContents(req.messages, model), generationConfig, safety: accountSettings(profile).safety });
+        const cleanBraille = shouldCleanBraille(profile, req);
+        const clean = (t) => (cleanBraille && t.includes('\u2800') ? t.replaceAll('\u2800', ' ') : t);
+        return { body, clean };
+    }
+
+    // Test checks the credentials, the project and the Interactions API with a list read, which bills
+    // nothing; Check (pictures) would need a model call, so it is answered with what Google documents
+    async function probeAnswer(profile, req, signal) {
+        if (req.messages.some(m => Array.isArray(m?.images) && m.images.length)) {
+            throw new LlmError('bad_request', 'Check would queue a billable Deferred call that cannot finish in time. Every Deferred-tier Gemini model reads pictures: set Sees pictures to Yes');
+        }
+        await runner.probe(profile, signal);
+        return { content: 'ok', finishReason: 'stop' };
+    }
+
+    ctx.llm.registerAdapter({
+        kind: DEFERRED_KIND,
+        displayName: 'Google Vertex AI (Deferred)',
+        defaultBaseUrl: DEFERRED_HOST,
+        requiresBaseUrl: false,
+        // json: the Interactions reference documents no JSON mode for Vertex, so none is claimed
+        capabilities: { streaming: true, json: false, reasoning: true, vision: true, deferred: true },
+        paramTable: deferredParams('', null),
+
+        async chat(profile, req, signal) {
+            if (readProbe(req)) return probeAnswer(profile, req, signal);
+            return runner.chat(profile, prepareDeferred(profile, req), signal);
+        },
+
+        async *chatStream(profile, req, signal) {
+            if (readProbe(req)) {
+                const out = await probeAnswer(profile, req, signal);
+                yield { text: out.content };
+                yield { done: { finishReason: out.finishReason } };
+                return;
+            }
+            yield* runner.run(profile, prepareDeferred(profile, req), signal, { live: true });
+        },
+
+        async listModels(profile, signal) {
+            // the list read is what tests the key, token or JSON and the project; a refusal other than
+            // auth (an older revision, a proxy) still leaves the documented list
+            try {
+                await runner.probe(profile, signal);
+            } catch (err) {
+                if (err?.name === 'AbortError' || err?.kind === 'auth' || err?.kind === 'bad_request' || err?.status === 401 || err?.status === 403) throw err;
+            }
+            // every model on the deferred-tier page is multimodal Gemini; their context sizes are not on it
+            return DEFERRED_MODELS.map(id => ({ id, vision: true }));
+        },
+    });
 }
