@@ -269,9 +269,10 @@ export function createDeferredRunner(deps) {
         }
     }
 
-    // the credential is in it too, so two libraries holding the same connection id never share a turn
+    // not the credential: a token pasted afresh mid-wait must still pick up the turn already queued
+    // (connection ids are random UUIDs, server/routes/llm.js)
     function fingerprint(profile, collection, json) {
-        return createHash('sha256').update(`${profile?.id ?? ''}\n${profile?.api_key ?? ''}\n${collection}\n${json}`).digest('hex');
+        return createHash('sha256').update(`${profile?.id ?? ''}\n${collection}\n${json}`).digest('hex');
     }
 
     function sweep() {
