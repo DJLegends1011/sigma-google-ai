@@ -112,6 +112,31 @@ test('Stop during the queue cancels the turn at Google', async () => {
     assert.equal(fake.interactions.get(id).cancelled, true);
 });
 
+test('a kept request is listed in the extension\'s own data folder (ctx.files.shared), with no prompt or key, and leaves it once delivered', async () => {
+    const file = path.join(process.env.CL_EXTENSIONS_DIR, '.data', 'google-ai', 'deferred-inflight.json');
+    assert.equal((await s.api('/settings', 'PATCH', { 'ext:google-ai:deferredOnStop': 'keep' })).status, 200);
+    try {
+        fake.plan.next = { polls: ['queued', 'queued', 'queued', 'completed'] };
+        const ac = new AbortController();
+        const resp = await s.apiRequest('/llm/chat', 'POST', { profileId, stream: true, messages: [{ role: 'user', content: 'Kept across a restart' }] }, { signal: ac.signal });
+        const reader = resp.body.getReader();
+        await reader.read();
+        for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise(r => setTimeout(r, 30));
+        ac.abort();
+        const saved = fs.readFileSync(file, 'utf8');
+        assert.equal(JSON.parse(saved).length, 1);
+        assert.ok(!saved.includes('Kept across') && !saved.includes('ya29'), saved);
+        // the same request again picks it up and the list empties
+        const creates = fake.creates().length;
+        const again = await s.api('/llm/chat', 'POST', { profileId, messages: [{ role: 'user', content: 'Kept across a restart' }] });
+        assert.equal(again.status, 200, JSON.stringify(again.body));
+        assert.equal(fake.creates().length, creates);
+        assert.equal(fs.existsSync(file), false);
+    } finally {
+        await s.api('/settings', 'PATCH', { 'ext:google-ai:deferredOnStop': 'cancel' });
+    }
+});
+
 test('a non-streaming call (/api/llm/chat, what ctx.llm.chat uses) waits for the turn and returns its usage', async () => {
     fake.plan.next = { polls: ['queued', 'completed'] };
     const r = await s.api('/llm/chat', 'POST', { profileId, messages: [{ role: 'user', content: 'Summarize.' }] });

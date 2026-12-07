@@ -64,7 +64,7 @@ Feasible as a native connection kind, with two real constraints:
 ## 4. Architectural decisions
 
 1. **Never another tier.** Every create body sets `service_tier: 'deferred'`, `background: true`, `store: true` (`deferredBody`). The create answer must echo `service_tier: "deferred"` ([DT] shows it does); anything else, including a missing field, cancels the turn while it is still queued (free) and fails the reply. There is no code path from this kind to `generateContent`. Google separately guarantees no spill-over [DT "No fallback to standard rates"]. *Risk:* if Google stops echoing `service_tier` on create, every request fails loudly until the check is relaxed; that is the intended direction of failure.
-2. **Duplicate prevention.** A request is fingerprinted (SHA-256 of connection id + collection URL + exact body; not the credential, so re-pasting a fresh access token mid-wait still picks up the queued turn. Connection ids are random UUIDs, `server/routes/llm.js` 76). While a turn for that fingerprint is in flight (or kept after a Stop), an identical request joins it. The registry entry exists before the create is answered, so two simultaneous identical requests make one create. A finished turn leaves the registry once delivered, so a deliberate Regenerate of the same prompt queues a new turn.
+2. **Duplicate prevention.** A request is fingerprinted: SHA-256 of connection id + scope + collection URL + exact body. The scope is the account (a hash of its library file's path, which the `llm.request` filter reads from `facts.db.name`) and the credential's identity, which a token refresh leaves the same: a credentials JSON's `client_email` (or `client_id`) and project, an Express key's hash, and for a pasted `ya29.` token nothing, because its project is in the collection URL and a token pasted afresh mid-wait must still pick up the queued turn. See §8. While a turn for that fingerprint is in flight (or kept after a Stop), an identical request joins it. The registry entry exists before the create is answered, so two simultaneous identical requests make one create. A finished turn leaves the registry once delivered, so a deliberate Regenerate of the same prompt queues a new turn.
 3. **No automatic resend of an ambiguous create.** A create that fails on the network, times out (60 s), or is answered 408 or 5xx is a non-retryable error saying it may or may not have been queued, so Σ's own retry (`service.js` 147-149, 203) never re-sends it. A 429 stays retryable (a rate-limited create was not accepted).
 4. **Stop.** The create always runs to its answer (its own 60 s signal), so a Stop pressed during it still yields an id to cancel. On abort, policy `cancel` (default) cancels at Google unless another identical request is still attached; policy `keep` leaves it running for a later identical request. Polling errors (auth, network after 5 tries) do **not** cancel: the message says the turn is still at Google and that sending the same request picks it up.
 5. **Auth refresh.** Every create/poll/stream/cancel call resolves credentials afresh (`vertexAuth` → `mintToken`, cached until a minute before expiry), so a credentials JSON keeps working through a multi-hour wait (tested: each poll carried a new token). A pasted `ya29.` token cannot be refreshed; after ~1 h the poll fails with an auth error, without cancelling.
@@ -114,8 +114,33 @@ Limitations a Prompt Ledger must know:
 3. **`service_tier` echo on create** (documented, not observed). If absent live, decision 1 needs revisiting with you, not silently relaxed.
 4. **`Api-Revision: 2026-05-20`** is pinned because [REF]'s examples send it and its shapes are what the parser reads; [DT]'s samples send none. A live answer confirms both shapes match.
 5. **A cancel that fails is only logged** (for example a pasted `ya29.` token that expired during the wait): Σ has already closed the reply by then, so the user isn't told, and a turn already running is billed. Use a credentials JSON for long waits.
-6. **Σ restart loses the in-flight registry**; kept or running turns finish at Google and are billed but can't be joined after a restart. Persisting the registry (ids + fingerprints) in the extension's storage is a follow-up.
+6. **Restart recovery is lazy** (§8): a leftover is cancelled (under Stop = cancel) only when its connection is next used, because the extension holds no credentials of its own to cancel with at boot. Until then it runs and may be billed. A connection deleted before that leaves its leftovers to finish at Google; they drop from the list after 7 days.
 7. **Heartbeat reliance** on undocumented empty-event behaviour (§1). Worth a request to Reaper for a documented keep-alive or a per-adapter timeout override, using the `sigma-reaper-requests` template.
 8. **Non-streaming callers** time out at 5 min (Σ's ceiling, not ours). An extension that needs deferred batch work would want a job-style door (`ctx.jobs`) rather than `ctx.llm.chat`.
 9. **Model context sizes** are not on the Deferred page, so the model list carries none.
 10. **`paramTable` is not shown to the UI** (`server/llm/registry.js` `listKinds`, 20-29 sends `capabilities` only), so the connection editor still offers Top K etc. for this kind; they are dropped with a debug line (`server/llm/params.js` `translateParams`).
+
+## 8. Restart recovery and duplicate isolation (added after the first review)
+
+### Restart recovery
+
+Σ gives an adapter no request object and no account handle, and keeps no generation running across a restart: the page's stream ends and the route's signal aborts. What the extension can do, and does:
+
+- **Where:** `ctx.files.shared()` (`extensions/installed/.data/google-ai/deferred-inflight.json`), written whole on every change (`FileFolder.write`: temp file + rename). Each entry: `key` (the fingerprint hash), `id` (Google's interaction id), `scope` (account hash + credential identity), `profileId`, `model`, `created`, `status`. No prompt, reply or credential (tested: the e2e test reads the real file).
+- **Why not a per-library `x_google_ai_` table:** it would be per account (better), but LAN Sync copies declared `x_` tables (`lan-sync/server/manifest.js` 100-129) to the phone, whose Σ shares the connection ids and could cancel or join the PC's turns. The guide asks extensions to avoid account data in `shared()` (`docs/guide.html` 1833); the file holds only ids and hashes, and each entry is tied to its account by the scope, so one account's entry can never be joined or cancelled from another.
+- **On boot** the list is loaded as restored entries. An identical request (same account, connection, credential identity, project and body) joins its entry, which a Regenerate of the same message after a restart is. Under Stop = cancel, the first request on a connection cancels that connection's other restored entries in the same scope, since the restart dropped their page just as a closed tab would; under Stop = keep they stay joinable for 7 days.
+- **Not possible without core changes:** cancelling at boot (no credentials until a request brings the connection), or resuming the reply into the chat on its own (Σ has no door for an adapter to write a reply nobody asked for). A future core door for long-running generations would make this proper.
+
+### Duplicate isolation, verified
+
+| Case | Before this change | Now | Test |
+|---|---|---|---|
+| Two accounts, same connection id (a backup restored into a second account), same prompt | **shared one turn** | separate | `isolation: … two accounts` |
+| Two projects via settings (token or JSON) | separate (project in URL) | separate | `isolation: two Google Cloud projects …` |
+| Two Express keys, no project set (one address for every key) | **shared one turn** | separate | same test |
+| Two service accounts, same project | **shared one turn** | separate | `isolation: two service accounts …` |
+| Same account, project and token re-pasted | joined | joined (intended) | same test |
+| Two connections (different UUIDs) | separate | separate | existing tests |
+
+The three cases marked shared failed on the merged pre-change code (`a1522bf`) and pass now. Account isolation depends on the `llm.request` filter seeing `facts.db` with its `name` (better-sqlite3's file path; `server/db/database.js` `openDb`), the same undocumented route as the Test probe mark.
+

@@ -7,7 +7,7 @@
 //      the same credentials as "vertex"; see deferred.js
 // 1 and 2 speak generateContent; 3 speaks interactions.create / get / cancel.
 
-import { createSign } from 'node:crypto';
+import { createSign, createHash } from 'node:crypto';
 import {
     DEFERRED_KIND, DEFERRED_HOST, DEFERRED_MODELS, API_REVISION, POLL_DEFAULTS, POLL_LIMITS,
     createDeferredRunner, deferredBody, deferredParams,
@@ -72,8 +72,11 @@ const DEFAULTS = {
     deferredPollSeconds: POLL_DEFAULTS.firstMs / 1000, deferredPollMaxSeconds: POLL_DEFAULTS.maxMs / 1000,
     deferredOnStop: 'cancel', deferredNotes: 'on', deferredStream: 'on',
 };
-// the key an llm.request filter puts on a Test call of the deferred kind (see the hook below)
-const PROBE_KEY = '_googleAiDeferredProbe';
+// the key an llm.request filter puts on a call of the deferred kind: { account, probe } (see the hook below)
+const MARK_KEY = '_googleAiDeferred';
+// the in-flight Deferred list, in this extension's shared folder (ctx.files.shared())
+const INFLIGHT_FILE = 'deferred-inflight.json';
+const sha = (text) => createHash('sha256').update(String(text)).digest('hex');
 const ARGON_OR_NEWER = /argon|gemini-[3-9]/i;
 
 export function register(router, ctx) {
@@ -90,15 +93,20 @@ export function register(router, ctx) {
         return markProbe(req, facts);
     });
 
-    // STOPGAP: an adapter is not told why it is called. Settings > AI's Test and Check (purpose 'test')
-    // must not queue a billable Deferred turn Sigma will give up on after 15 s, so the request filter marks
-    // them with one key, which reaches the adapter unchanged (server/llm/service.js buildRequest, withImages).
-    // Undocumented; kept to this helper and readProbe.
+    // STOPGAP: an adapter is told neither why it is called nor for which account. The request filter
+    // marks a deferred-kind request with one key, which reaches the adapter unchanged
+    // (server/llm/service.js buildRequest, withImages). Undocumented; kept to markProbe and markOf.
+    //   probe: Settings > AI's Test and Check (purpose 'test') must not queue a billable Deferred turn
+    //          Sigma gives up on after 15 s
+    //   account: a hash of the account's library file, so two accounts never share a Deferred turn,
+    //          and the same across restarts, so a turn from before one can be picked up again
     function markProbe(req, facts) {
-        if (facts?.purpose !== 'test' || facts?.profileKind !== DEFERRED_KIND || !req || typeof req !== 'object') return req;
-        return { ...req, [PROBE_KEY]: true };
+        if (facts?.profileKind !== DEFERRED_KIND || !req || typeof req !== 'object') return req;
+        const account = facts?.db?.name ? sha(facts.db.name).slice(0, 32) : '';
+        return { ...req, [MARK_KEY]: { account, probe: facts?.purpose === 'test' } };
     }
-    const readProbe = (req) => req?.[PROBE_KEY] === true;
+    const markOf = (req) => (req?.[MARK_KEY] && typeof req[MARK_KEY] === 'object' ? req[MARK_KEY] : {});
+    const readProbe = (req) => markOf(req).probe === true;
 
     function accountSettings(profile) {
         const db = (profile?.id && dbByProfile.get(profile.id)) || lastDb;
@@ -510,10 +518,34 @@ export function register(router, ctx) {
         };
     }
 
+    // Which Google identity a connection's API Key field is, unchanged by a token refresh: a credentials
+    // JSON's service account (or OAuth client) and project, an express key's hash, and for a pasted
+    // access token nothing (the project is in the address, and a token pasted afresh must still join)
+    function credentialIdentity(profile) {
+        const raw = String(profile?.api_key || '').trim();
+        if (raw.startsWith('{')) {
+            try {
+                const c = JSON.parse(raw);
+                return `json:${sha(`${c.client_email || c.client_id || ''}\n${c.project_id || c.quota_project_id || ''}`).slice(0, 32)}`;
+            } catch { return 'json:unreadable'; }
+        }
+        if (/^ya29\./.test(raw)) return 'token';
+        return raw ? `key:${sha(raw).slice(0, 32)}` : '';
+    }
+    const deferredScope = (profile, req) => `${markOf(req).account || ''}|${credentialIdentity(profile)}`;
+
+    // the in-flight list across restarts; ctx.files arrived in api 2.3, a stand-in without it keeps none
+    const shared = typeof ctx.files?.shared === 'function' ? ctx.files.shared() : null;
+    const inflightStore = shared ? {
+        load: () => shared.readJson(INFLIGHT_FILE, []),
+        save: (list) => (list.length ? shared.writeJson(INFLIGHT_FILE, list) : shared.remove(INFLIGHT_FILE)),
+    } : null;
+
     const runner = createDeferredRunner({
         kit: ctx.llm.kit,
         endpoint: (profile, path, signal) => deferredDoor.endpoint(profile, path, signal),
         options: deferredOptions,
+        store: inflightStore,
         log: (line) => console.log(`[google-ai] deferred: ${line}`),
     });
 
@@ -524,7 +556,7 @@ export function register(router, ctx) {
         const body = deferredBody({ model, shaped: toContents(req.messages, model), generationConfig, safety: accountSettings(profile).safety });
         const cleanBraille = shouldCleanBraille(profile, req);
         const clean = (t) => (cleanBraille && t.includes('\u2800') ? t.replaceAll('\u2800', ' ') : t);
-        return { body, clean };
+        return { body, clean, scope: deferredScope(profile, req) };
     }
 
     // Test checks the credentials, the project and the Interactions API with a list read, which bills

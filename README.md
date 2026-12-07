@@ -30,7 +30,7 @@ What the Deferred kind can't do that the other two can:
 - **Top K, presence and frequency penalties, and JSON mode** aren't sent. Google's Interactions API, which the Deferred tier uses, doesn't document them. Σ still shows those controls on the connection, but this kind leaves them out of the request.
 - **Long waits outside the chat.** The chat, Chat Assistant and Creator streams wait as long as Google takes. Calls that don't stream (for example another extension calling `ctx.llm.chat`) are cut off by Σ after 5 minutes, and the request is then cancelled (or kept, per your setting).
 - **Safety settings** are sent, but Google's Interactions reference for Vertex doesn't list them (only the SDK's types do), so whether "Off" takes effect there is not confirmed yet.
-- **A Σ restart forgets requests in flight.** They keep running at Google and are billed; Σ can't pick them up again after the restart.
+- **Restarting Σ while a request waits.** Σ remembers the request (a list of interaction ids in the extension's own data folder, with no prompt, reply or key in it). Sending the same request again after the restart picks it up instead of paying twice. With Stop set to cancel, a leftover that you don't send again is cancelled the next time you use that connection; until then it keeps running at Google and may be billed.
 
 Settings for this kind (in **Settings > Extensions > Google Gemini**): how soon Σ first checks on a queued request and the longest wait between checks, what Stop does, whether queue status shows in the Thinking fold, and whether a running reply streams.
 
@@ -56,7 +56,7 @@ Settings for this kind (in **Settings > Extensions > Google Gemini**): how soon 
 **It has a server half** (code that runs on the computer hosting Σ). That half makes the requests to Google.
 
 - **Sends:** your prompts (the whole chat request Σ builds, images included) and your key or token go to Google: `generativelanguage.googleapis.com` for AI Studio, `aiplatform.googleapis.com` (or your region's `…-aiplatform.googleapis.com`) for Vertex, and `aiplatform.googleapis.com` for Vertex AI (Deferred). With a credentials JSON, it also asks `oauth2.googleapis.com` for access tokens. Nothing is sent anywhere else, and nothing is sent to the extension's author.
-- **Writes:** nothing but its own settings. Your key, token or JSON is stored by Σ with the connection, like any other connection's key. Deferred requests are stored by Google for 7 days, because the tier requires it (Google's rule, not the extension's).
+- **Writes:** its own settings, and while a Deferred request waits, a small list in its data folder (`extensions/installed/.data/google-ai/deferred-inflight.json`): each waiting request's Google interaction id, a hash identifying it, the connection's id, the model and the time. No prompt, reply or key. It empties as requests finish. Your key, token or JSON is stored by Σ with the connection, like any other connection's key. Deferred requests are stored by Google for 7 days, because the tier requires it (Google's rule, not the extension's).
 - **Reads:** the connection you set up and its own settings.
 
 ## Tests

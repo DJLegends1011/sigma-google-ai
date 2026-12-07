@@ -384,7 +384,22 @@ test('create: an unreachable Google is not retried (it may have queued), a 429 i
 
 // ---- the extension as Sigma loads it ----
 
-function boot(settings = {}) {
+// a ctx.files.shared() stand-in kept in memory, so two boots can share it like a restart does
+function memoryFolder() {
+    const files = new Map();
+    return {
+        files,
+        read: (n) => files.get(n) ?? null,
+        readJson: (n, fb = null) => (files.has(n) ? JSON.parse(files.get(n)) : fb),
+        write: (n, d) => { files.set(n, String(d)); },
+        writeJson: (n, v) => { files.set(n, JSON.stringify(v, null, 2)); },
+        remove: (n) => { files.delete(n); },
+        list: () => [...files.keys()],
+        path: (n) => n,
+    };
+}
+
+function boot(settings = {}, { folder = null } = {}) {
     const adapters = new Map();
     const hooks = [];
     const store = { ...settings };
@@ -392,11 +407,12 @@ function boot(settings = {}) {
         llm: { kit: KIT, registerAdapter: (a) => { adapters.set(a.kind, a); return () => {}; } },
         hooks: { add: (name, fn) => { hooks.push({ name, fn }); } },
         setting: (_db, key) => store[key],
+        ...(folder ? { files: { shared: () => folder } } : {}),
     };
     register({}, ctx);
     // what server/llm/service.js buildRequest does before an adapter sees a request
     const request = (kind, req, facts = {}) => hooks.filter(h => h.name === 'llm.request')
-        .reduce((r, h) => h.fn(r, { db: {}, profileKind: kind, profileId: 'p1', purpose: 'chat', ...facts }), req);
+        .reduce((r, h) => h.fn(r, { db: { name: 'D:/data/default/library.db' }, profileKind: kind, profileId: 'p1', purpose: 'chat', ...facts }), req);
     return { adapters, request, store };
 }
 const msgs = [{ role: 'system', content: 'You are Ann.' }, { role: 'user', content: 'Hello' }];
@@ -506,6 +522,132 @@ test('deferred streaming through the adapter cleans Braille blanks like the othe
     fake.plan.next = { polls: ['completed'], final: { ...FINAL, steps: [{ type: 'model_output', content: [{ type: 'text', text: 'a\u2800b' }] }] } };
     const evs = await collect(d.chatStream({ id: 'p1', api_key: 'ya29.tok', base_url: `${fake.base}${ROOT}`, model: 'gemini-4-argon' }, request(DEFERRED_KIND, { messages: msgs, params: {} }), new AbortController().signal));
     assert.equal(textOf(evs), 'a b');
+});
+
+// ---- duplicate isolation: accounts, projects, credentials ----
+
+// two requests with the same words while the first is still queued: answers how many creates they made
+async function sameWordsTwice(first, second) {
+    const creates = fake.creates().length;
+    fake.plan.next = { polls: ['queued', 'queued', 'completed'] };
+    const a = first.adapter.chat(first.profile, first.req, new AbortController().signal);
+    await new Promise(r => setTimeout(r, 30));
+    fake.plan.next = { polls: ['queued', 'completed'] };
+    const b = second.adapter.chat(second.profile, second.req, new AbortController().signal);
+    const [ra, rb] = await Promise.all([a, b]);
+    assert.equal(ra.content, 'Ann slams the mug down.');
+    assert.equal(rb.content, 'Ann slams the mug down.');
+    return fake.creates().length - creates;
+}
+const words = () => [{ role: 'user', content: `Isolation ${++uniq}` }];
+const fast = { deferredPollSeconds: 1, deferredPollMaxSeconds: 1, deferredNotes: 'off' };
+
+test('isolation: the same request from two accounts (libraries) on one server queues two turns', async () => {
+    const { adapters, request } = boot({ ...fast, vertexProject: 'proj' });
+    const d = adapters.get('vertex-deferred');
+    const profile = { id: 'same-uuid', api_key: 'ya29.tok', base_url: `${fake.base}${ROOT}`, model: 'gemini-4-argon' };
+    const m = words();
+    const mk = (lib) => ({ adapter: d, profile, req: request(DEFERRED_KIND, { messages: m, params: {} }, { db: { name: lib } }) });
+    assert.equal(await sameWordsTwice(mk('D:/data/alice/library.db'), mk('D:/data/bob/library.db')), 2);
+    assert.equal(await sameWordsTwice(mk('D:/data/alice/library.db'), mk('D:/data/alice/library.db')), 1, 'the same account still joins');
+});
+
+test('isolation: two Google Cloud projects, or two express keys with no project, never share a turn', async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => realFetch(String(url).replace('https://aiplatform.googleapis.com', fake.base).replace(/\/v1beta1\//, `${ROOT}/`).replace(/\/v1\/projects\/[^/]+\/locations\/global\//, `${ROOT}/`), init);
+    try {
+        // projects named in settings: a token, project A then project B
+        const a = boot({ ...fast, vertexProject: 'proj-a' });
+        const b = boot({ ...fast, vertexProject: 'proj-b' });
+        const m = words();
+        const p = { id: 'p1', api_key: 'ya29.tok', base_url: '', model: 'gemini-4-argon' };
+        assert.equal(await sameWordsTwice(
+            { adapter: a.adapters.get(DEFERRED_KIND), profile: p, req: a.request(DEFERRED_KIND, { messages: m, params: {} }) },
+            { adapter: b.adapters.get(DEFERRED_KIND), profile: p, req: b.request(DEFERRED_KIND, { messages: m, params: {} }) },
+        ), 2, 'two projects');
+        // express keys with no project: one address for every key, so the key itself must separate them
+        const e = boot(fast);
+        const d = e.adapters.get(DEFERRED_KIND);
+        const m2 = words();
+        const k = (key) => ({ adapter: d, profile: { id: 'p1', api_key: key, base_url: '', model: 'gemini-3.8-flash' }, req: e.request(DEFERRED_KIND, { messages: m2, params: {} }) });
+        assert.equal(await sameWordsTwice(k('AQ.key-of-project-a'), k('AQ.key-of-project-b')), 2, 'two express keys');
+        assert.equal(await sameWordsTwice(k('AQ.key-of-project-a'), k('AQ.key-of-project-a')), 1, 'the same key joins');
+    } finally { globalThis.fetch = realFetch; }
+});
+
+test('isolation: two service accounts differ, but a re-pasted access token for the same project still joins', async () => {
+    const { adapters, request } = boot({ ...fast, vertexProject: 'proj' });
+    const d = adapters.get('vertex-deferred');
+    const m = words();
+    const base = `${fake.base}${ROOT}`;
+    const mk = (api_key) => ({ adapter: d, profile: { id: 'p1', api_key, base_url: base, model: 'gemini-4-argon' }, req: request(DEFERRED_KIND, { messages: m, params: {} }) });
+    assert.equal(await sameWordsTwice(mk('ya29.first-paste'), mk('ya29.pasted-again-later')), 1);
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const sa = (email) => JSON.stringify({ type: 'service_account', client_email: email, private_key: pem, project_id: 'proj', token_uri: `${fake.base}/token` });
+    const m2 = words();
+    const mk2 = (api_key) => ({ adapter: d, profile: { id: 'p1', api_key, base_url: base, model: 'gemini-4-argon' }, req: request(DEFERRED_KIND, { messages: m2, params: {} }) });
+    assert.equal(await sameWordsTwice(mk2(sa('one@proj.iam.gserviceaccount.com')), mk2(sa('two@proj.iam.gserviceaccount.com'))), 2);
+});
+
+// ---- restart recovery ----
+
+test('restart: a kept turn is saved without prompt or key, and the same request after a restart picks it up', async () => {
+    const folder = memoryFolder();
+    const settings = { ...fast, vertexProject: 'proj', deferredOnStop: 'keep' };
+    const profile = { id: 'p1', api_key: 'ya29.secret-token', base_url: `${fake.base}${ROOT}`, model: 'gemini-4-argon' };
+    const m = [{ role: 'user', content: 'A very private prompt' }];
+    const first = boot(settings, { folder });
+    fake.plan.next = { polls: ['queued', 'queued', 'completed'] };
+    const ac = new AbortController();
+    const evs = first.adapters.get(DEFERRED_KIND).chatStream(profile, first.request(DEFERRED_KIND, { messages: m, params: {} }), ac.signal);
+    await assert.rejects((async () => { for await (const ev of evs) if (!ev.done) ac.abort(); })(), { name: 'AbortError' });
+    const saved = folder.read('deferred-inflight.json');
+    assert.ok(saved, 'the in-flight list was written');
+    assert.equal(JSON.parse(saved).length, 1);
+    assert.ok(!saved.includes('private prompt') && !saved.includes('secret-token'), saved);
+
+    // the restart: a fresh module state reading the same folder
+    const creates = fake.creates().length;
+    const second = boot(settings, { folder });
+    const out = await second.adapters.get(DEFERRED_KIND).chat(profile, second.request(DEFERRED_KIND, { messages: m, params: {} }), new AbortController().signal);
+    assert.equal(out.content, 'Ann slams the mug down.');
+    assert.equal(fake.creates().length, creates, 'no second turn was queued');
+    assert.equal(folder.read('deferred-inflight.json'), null, 'a delivered turn leaves the list');
+});
+
+test('restart: under "cancel", a turn left from before the restart is cancelled the next time its connection is used; other connections\' are not', async () => {
+    const folder = memoryFolder();
+    const settings = { ...fast, vertexProject: 'proj' };
+    const profile = { id: 'p1', api_key: 'ya29.tok', base_url: `${fake.base}${ROOT}`, model: 'gemini-4-argon' };
+    const other = { ...profile, id: 'p2' };
+    // two turns in flight when Sigma stops (the restart drops the page without a Stop)
+    const first = boot(settings, { folder });
+    const d1 = first.adapters.get(DEFERRED_KIND);
+    fake.plan.next = { polls: ['queued'] };
+    d1.chat(profile, first.request(DEFERRED_KIND, { messages: words(), params: {} }), new AbortController().signal).catch(() => {});
+    await new Promise(r => setTimeout(r, 30));
+    fake.plan.next = { polls: ['queued'] };
+    d1.chat(other, first.request(DEFERRED_KIND, { messages: words(), params: {} }, { profileId: 'p2' }), new AbortController().signal).catch(() => {});
+    await new Promise(r => setTimeout(r, 30));
+    const list = JSON.parse(folder.read('deferred-inflight.json'));
+    assert.equal(list.length, 2);
+
+    const second = boot(settings, { folder });
+    const cancels = fake.cancels().length;
+    fake.plan.next = { polls: ['completed'] };
+    const out = await second.adapters.get(DEFERRED_KIND).chat(profile, second.request(DEFERRED_KIND, { messages: words(), params: {} }), new AbortController().signal);
+    assert.equal(out.content, 'Ann slams the mug down.');
+    const cancelled = fake.cancels().slice(cancels).map(c => c.path.split('/').at(-2));
+    assert.deepEqual(cancelled, [list.find(e => e.profileId === 'p1').id], 'only p1\'s leftover');
+    assert.deepEqual(JSON.parse(folder.read('deferred-inflight.json')).map(e => e.profileId), ['p2']);
+});
+
+test('restart: an unreadable in-flight file is logged and ignored, not fatal', () => {
+    const folder = memoryFolder();
+    folder.readJson = () => { throw new Error('deferred-inflight.json is not JSON'); };
+    const { adapters } = boot({}, { folder });
+    assert.ok(adapters.get(DEFERRED_KIND));
 });
 
 // ---- the two generateContent kinds are unchanged ----

@@ -180,6 +180,7 @@ const TICK = Symbol('tick');
  *   kit: Sigma's ctx.llm.kit (LlmError, classifyUpstream, boundedErrorText, networkError, readJsonBody, parseSse)
  *   endpoint(profile, path, signal) -> { url, headers }   fresh credentials on every call
  *   options(profile) -> { firstMs, maxMs, onStop: 'cancel'|'keep', notes: boolean, stream: boolean }
+ *   store?: { load() -> entries[], save(entries) }   the in-flight list kept across restarts
  *   sleep?(ms, signal), now?(), heartbeatMs?, silentMs?, log?(line)
  */
 export function createDeferredRunner(deps) {
@@ -193,6 +194,37 @@ export function createDeferredRunner(deps) {
     // one entry per request in flight (or finished with nobody there to take it), by the request's
     // fingerprint: the same request again joins it instead of queueing (and paying for) a second turn
     const jobs = new Map();
+    const store = deps.store || null;
+
+    // what survives a restart: ids, hashes and times, never a prompt, a reply or a credential
+    function persist() {
+        if (!store) return;
+        const list = [];
+        for (const j of jobs.values()) {
+            if (j.id) list.push({ key: j.key, id: j.id, scope: j.scope, profileId: j.profileId, model: j.model, created: j.created, status: j.status });
+        }
+        try { store.save(list); } catch (err) { log(`could not save the in-flight list: ${err?.message || err}`); }
+    }
+    function drop(key, job) {
+        if (jobs.get(key) !== job) return false;
+        jobs.delete(key);
+        persist();
+        return true;
+    }
+    // a restart's leftovers: each is joinable by the same request again, and settled (cancelled or kept,
+    // per the Stop setting) the first time its connection is used for anything else
+    if (store) {
+        let saved = [];
+        try { saved = store.load() || []; } catch (err) { log(`could not read the in-flight list: ${err?.message || err}`); }
+        for (const e of Array.isArray(saved) ? saved : []) {
+            if (!e || typeof e.key !== 'string' || typeof e.id !== 'string' || jobs.has(e.key)) continue;
+            jobs.set(e.key, {
+                id: e.id, key: e.key, scope: String(e.scope ?? ''), profileId: String(e.profileId ?? ''), model: String(e.model ?? ''),
+                created: Number(e.created) || 0, status: String(e.status || 'queued'), attached: 0, restored: true, ready: Promise.resolve(),
+            });
+        }
+        if (jobs.size) log(`${jobs.size} Deferred request(s) from before the restart are still tracked`);
+    }
 
     async function fetchUpstream(profile, method, path, body, signal) {
         const { url, headers } = await endpoint(profile, path, signal);
@@ -269,15 +301,29 @@ export function createDeferredRunner(deps) {
         }
     }
 
-    // not the credential: a token pasted afresh mid-wait must still pick up the turn already queued
-    // (connection ids are random UUIDs, server/routes/llm.js)
-    function fingerprint(profile, collection, json) {
-        return createHash('sha256').update(`${profile?.id ?? ''}\n${collection}\n${json}`).digest('hex');
+    // scope: the account and the credential's identity (stable across token refreshes; see index.js
+    // deferredScope). The collection URL names the project. A token pasted afresh still joins.
+    function fingerprint(profile, scope, collection, json) {
+        return createHash('sha256').update(`${profile?.id ?? ''}\n${scope}\n${collection}\n${json}`).digest('hex');
     }
 
     function sweep() {
         const cutoff = now() - KEEP_MS;
-        for (const [k, j] of jobs) if (j.created < cutoff) jobs.delete(k);
+        let changed = false;
+        for (const [k, j] of jobs) if (j.created < cutoff) { jobs.delete(k); changed = true; }
+        if (changed) persist();
+    }
+
+    // restored turns of this connection and scope that the current request is not: under 'cancel' they
+    // are stopped at Google (the restart dropped their page, as a closed tab does); under 'keep' they wait
+    async function settleRestored(profile, scope, opts, currentKey) {
+        if (opts.onStop !== 'cancel') return;
+        for (const [k, j] of [...jobs]) {
+            if (!j.restored || k === currentKey || j.attached > 0 || j.profileId !== String(profile?.id ?? '') || j.scope !== scope) continue;
+            drop(k, j);
+            log(`cancelling ${j.id}, left from before the restart`);
+            await cancelQuietly(profile, j.id);
+        }
     }
 
     // races one pending read with a heartbeat clock
@@ -381,24 +427,26 @@ export function createDeferredRunner(deps) {
      * One deferred turn as Sigma stream events. live: streaming (notes, SSE, heartbeats), else a
      * plain poll for the non-stream path.
      */
-    async function* run(profile, { body, clean = (t) => t }, signal, { live = true } = {}) {
+    async function* run(profile, { body, clean = (t) => t, scope = '' }, signal, { live = true } = {}) {
         const opts = options(profile);
         const json = JSON.stringify(body);
         const { url: collection } = await endpoint(profile, '/interactions', signal);
         sweep();
-        const key = fingerprint(profile, collection, json);
+        const key = fingerprint(profile, scope, collection, json);
+        await settleRestored(profile, scope, opts, key);
         let job = jobs.get(key);
         if (job) {
-            log(`joined ${job.id || 'a request being queued'} (${job.status}) instead of queueing the same request again`);
+            log(`joined ${job.id || 'a request being queued'} (${job.status}${job.restored ? ', from before the restart' : ''}) instead of queueing the same request again`);
         } else {
             // in the map before the create is answered, so a second request sent meanwhile joins this one
-            const fresh = { id: null, key, created: now(), status: 'creating', attached: 0 };
+            const fresh = { id: null, key, scope, profileId: String(profile?.id ?? ''), model: String(body.model || ''), created: now(), status: 'creating', attached: 0 };
             fresh.ready = create(profile, json).then((c) => {
                 fresh.id = c.id;
                 fresh.status = c.status || 'queued';
                 log(`queued ${fresh.id} (${body.model})`);
+                if (jobs.get(key) === fresh) persist();
             });
-            fresh.ready.catch(() => { if (jobs.get(key) === fresh) jobs.delete(key); });
+            fresh.ready.catch(() => { drop(key, fresh); });
             jobs.set(key, fresh);
             job = fresh;
         }
@@ -426,7 +474,7 @@ export function createDeferredRunner(deps) {
                     if (isAbort(err, signal)) throw new DOMException('aborted', 'AbortError');
                     if (err?.status === 404) {
                         finished = true;
-                        jobs.delete(key);
+                        drop(key, job);
                         throw new LlmError('upstream', `the Deferred interaction ${job.id} no longer exists at Google (deleted, or past its 7-day retention)`);
                     }
                     if ((err?.kind === 'network' || err?.retryable) && ++netFails < NETWORK_TRIES) {
@@ -462,7 +510,7 @@ export function createDeferredRunner(deps) {
                     continue;
                 }
                 finished = true;
-                jobs.delete(key);
+                drop(key, job);
                 yield* settle(it, state, clean, job);
                 return;
             }
@@ -470,8 +518,7 @@ export function createDeferredRunner(deps) {
             job.attached--;
             // a stop or a dropped page: under 'cancel' the turn is stopped at Google, unless another
             // request for the same thing is still waiting on it
-            if (!finished && job.id && signal?.aborted && opts.onStop === 'cancel' && job.attached <= 0 && jobs.get(key) === job) {
-                jobs.delete(key);
+            if (!finished && job.id && signal?.aborted && opts.onStop === 'cancel' && job.attached <= 0 && drop(key, job)) {
                 await cancelQuietly(profile, job.id);
             }
         }
