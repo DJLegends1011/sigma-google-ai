@@ -47,6 +47,8 @@ const CANCEL_TIMEOUT_MS = 15000;
 // a create runs to its answer even after a Stop, so the id it answers can be cancelled
 const CREATE_TIMEOUT_MS = 60000;
 const STREAM_TRIES = 3;
+// a stream open this long with no event from Google is closed and the poll takes over again
+const STREAM_SILENT_MS = 10 * 60 * 1000;
 
 // ---- request ----
 
@@ -138,7 +140,8 @@ export function deferredUsage(u, tier) {
     return {
         prompt_tokens: input,
         completion_tokens: output + thinking,
-        total_tokens: n(u.total_tokens) || input + output + thinking + tool,
+        // Google's own total is input + output + thought (the reference's stream example: 533 + 27 + 230 = 790)
+        total_tokens: n(u.total_tokens) || input + output + thinking,
         input_tokens: input,
         output_tokens: output,
         cached_input_tokens: cached,
@@ -177,7 +180,7 @@ const TICK = Symbol('tick');
  *   kit: Sigma's ctx.llm.kit (LlmError, classifyUpstream, boundedErrorText, networkError, readJsonBody, parseSse)
  *   endpoint(profile, path, signal) -> { url, headers }   fresh credentials on every call
  *   options(profile) -> { firstMs, maxMs, onStop: 'cancel'|'keep', notes: boolean, stream: boolean }
- *   sleep?(ms, signal), now?(), heartbeatMs?, log?(line)
+ *   sleep?(ms, signal), now?(), heartbeatMs?, silentMs?, log?(line)
  */
 export function createDeferredRunner(deps) {
     const { kit, endpoint, options } = deps;
@@ -185,6 +188,7 @@ export function createDeferredRunner(deps) {
     const sleep = deps.sleep || defaultSleep;
     const now = deps.now || (() => Date.now());
     const heartbeatMs = deps.heartbeatMs || HEARTBEAT_MS;
+    const silentMs = deps.silentMs || STREAM_SILENT_MS;
     const log = deps.log || (() => {});
     // one entry per request in flight (or finished with nobody there to take it), by the request's
     // fingerprint: the same request again joins it instead of queueing (and paying for) a second turn
@@ -217,7 +221,16 @@ export function createDeferredRunner(deps) {
             }
             throw err;
         }
-        if (!resp.ok) throw hinted(classifyUpstream(resp, await boundedErrorText(resp)));
+        if (!resp.ok) {
+            const err = hinted(classifyUpstream(resp, await boundedErrorText(resp)));
+            // a 408 or 5xx may come after Google queued the turn: Sigma's own retry would queue (and bill) a
+            // second one. A 429 stays retryable: a rate-limited create was not accepted.
+            if (err.status === 408 || err.status >= 500) {
+                err.retryable = false;
+                err.message = `${err.message} (the Deferred request may or may not have been queued, so it was not sent again)`;
+            }
+            throw err;
+        }
         const data = await readJsonBody(resp, signal);
         if (!data?.id) throw new LlmError('upstream', 'Google answered the Deferred request without an interaction id');
         // the tier is checked before anything is billed: a turn cancelled while queued costs nothing
@@ -256,8 +269,9 @@ export function createDeferredRunner(deps) {
         }
     }
 
+    // the credential is in it too, so two libraries holding the same connection id never share a turn
     function fingerprint(profile, collection, json) {
-        return createHash('sha256').update(`${profile?.id ?? ''}\n${collection}\n${json}`).digest('hex');
+        return createHash('sha256').update(`${profile?.id ?? ''}\n${profile?.api_key ?? ''}\n${collection}\n${json}`).digest('hex');
     }
 
     function sweep() {
@@ -300,6 +314,7 @@ export function createDeferredRunner(deps) {
             }
             const it = parseSse(resp.body, inner.signal)[Symbol.asyncIterator]();
             pending = it.next();
+            let quiet = 0;
             for (;;) {
                 const clock = tick(heartbeatMs);
                 let r;
@@ -311,7 +326,13 @@ export function createDeferredRunner(deps) {
                 } finally {
                     clock.clear();
                 }
-                if (r === TICK) { yield {}; continue; }
+                if (r === TICK) {
+                    quiet += heartbeatMs;
+                    if (quiet >= silentMs) { log(`stream of ${job.id} silent for ${Math.round(quiet / 1000)}s; polling instead`); return 'dropped'; }
+                    yield {};
+                    continue;
+                }
+                quiet = 0;
                 if (r.done) return 'ended';
                 pending = it.next();
                 const raw = r.value?.data;

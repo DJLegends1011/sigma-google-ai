@@ -107,6 +107,7 @@ test('usage: old keys kept, each figure on its own, tier named', () => {
     });
     assert.equal(deferredUsage(null, 'deferred'), null);
     assert.equal(deferredUsage({ total_input_tokens: 5, total_output_tokens: 2 }).total_tokens, 7);
+    assert.equal(deferredUsage({ total_input_tokens: 533, total_output_tokens: 27, total_thought_tokens: 230, total_tool_use_tokens: 9 }).total_tokens, 790);
 });
 
 test('readOutput: steps, the older outputs shape, and output_text', () => {
@@ -194,6 +195,14 @@ test('a quiet running stream still sends empty events (Sigma drops a stream sile
     const firstText = evs.findIndex(e => e.text);
     assert.ok(evs.slice(1, firstText).filter(e => Object.keys(e).length === 0).length >= 2, 'heartbeats while Google was quiet');
     assert.equal(textOf(evs), 'Ann slams the mug down.');
+});
+
+test('a stream that stays open but silent is dropped and the poll finishes the turn', async () => {
+    fake.plan.next = { polls: ['in_progress', 'in_progress', 'completed'], stream: { hang: true, events: [] } };
+    const { runner } = runnerFor({ notes: false }, { silentMs: 75 });
+    const evs = await collect(runner.run(profile, prepared(), new AbortController().signal));
+    assert.equal(textOf(evs), 'Ann slams the mug down.');
+    assert.equal(doneOf(evs).finishReason, 'stop');
 });
 
 test('Stop while queued cancels at Google (free while queued) and frees the request', async () => {
@@ -358,6 +367,15 @@ test('create: an unreachable Google is not retried (it may have queued), a 429 i
 
     fake.plan.next = { createError: { status: 429, body: { error: { code: 'too_many_requests', message: 'slow down' } }, headers: { 'retry-after': '3' } } };
     await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => err.retryable === true && err.kind === 'rate_limit' && err.retryAfterMs === 3000);
+
+    for (const status of [408, 503]) {
+        fake.plan.next = { createError: { status, body: { error: { code: 'unavailable', message: 'try later' } } } };
+        await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => {
+            assert.equal(err.retryable, false, `${status} on create is not retried by Sigma (it may have queued)`);
+            assert.match(err.message, /may or may not have been queued/);
+            return true;
+        });
+    }
 
     fake.plan.next = { createError: { status: 400, body: { error: { code: 'invalid_request', message: 'bad endpoint' } } } };
     await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), /bad endpoint \(the Deferred tier needs the global endpoint/);
