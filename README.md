@@ -1,30 +1,42 @@
-# Google Gemini (AI Studio & Vertex AI) for Project Σ (`google-ai`)
+# Google Gemini for Project Σ (AI Studio and Vertex AI)
 
-> **Status:** `v1.0.1-beta`: beta release for testing.
+**Use Google's Gemini and Gemma models in Project Σ, through Google AI Studio or Vertex AI.** It adds two connection kinds to **Settings > AI** that talk to Gemini's own API, so thinking, images and safety settings work properly.
 
-Adds **two native connection kinds** for Google's Gemini `generateContent` API (`ctx.llm.registerAdapter`), modeled on the bundled Anthropic extension:
+> Beta. Made by a community member, not the Σ team.
 
-1. **Google AI Studio (Gemini API)** (`gemini`)
-   - Default Base URL: `https://generativelanguage.googleapis.com/v1beta`
-   - API Key field: your AI Studio key (`AIza…`), sent as `x-goog-api-key`.
-2. **Google Vertex AI** (`vertex`). The API Key field accepts any of:
-   - **Express-mode API key**: uses `https://aiplatform.googleapis.com/v1/publishers/google` and needs no project.
-   - **OAuth access token** (`ya29.…`, e.g. from `gcloud auth print-access-token`): needs a project set in Settings > Extensions. Tokens expire after about an hour.
-   - **Credentials JSON** pasted whole: a `service_account` key file, or `application_default_credentials.json` from `gcloud auth application-default login` (`authorized_user`). Access tokens are minted and refreshed automatically. The project comes from `project_id` / `quota_project_id` unless you set one in settings.
-   - With a token or JSON, the endpoint is `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google` (no prefix for `global`). A custom Base URL ending in `/publishers/google` overrides this.
+## Connection kinds
 
-## Features
+- **Google AI Studio (Gemini API):** paste your AI Studio key (`AIza…`).
+- **Google Vertex AI:** the API Key field takes any of these:
+  - an **Express-mode API key**. No project needed.
+  - an **access token** (`ya29.…`, for example from `gcloud auth print-access-token`). Set a project in **Settings > Extensions**. These tokens expire after about an hour.
+  - a whole **credentials JSON** pasted in: a service-account key, or `application_default_credentials.json` from `gcloud auth application-default login`. The extension gets fresh access tokens from it by itself, and takes the project from the file unless you set one.
+  - **Vertex AI location** in the extension's settings picks the region (`global` by default). A custom Base URL ending in `/publishers/google` overrides the address.
 
-- **Thinking**: a connection's **Reasoning effort** turns on `thinkingConfig.includeThoughts`, and the thought summary streams into the **Thinking** fold. Gemini 2.x uses `thinkingBudget` (1024 / 8192 / 24576). Gemini 3+ uses `thinkingLevel`. If a model lacks the chosen level, it gets the next level up (e.g. medium becomes high on `gemini-3-pro-preview`).
-- **Vision**: a message's images are sent as `inlineData` parts.
-- **Samplers**: temperature, top P, top K, max output tokens, stop sequences, presence and frequency penalties, seed, and JSON mode (`responseMimeType`).
-- **Safety filters**: `OFF` by default. You can also pick `BLOCK_NONE` or Google's defaults. A blocked prompt shows as an error; a blocked reply ends with `content_filter`.
-- **Braille JB whitespace (`U+2800` → space)**: converts Braille Pattern Blank characters (`⠀`) emitted by ShieldGemma / Braille JB prompts back into normal ASCII spaces as replies arrive (`Argon & Gemini 3+ models only` by default, or `All Gemini models` / `Off`), keeping word-wrapping and keyword triggers clean.
-- **Conversation shaping**: leading system messages become `systemInstruction`, and consecutive same-role turns are merged. The conversation always starts and ends on a user turn. For Gemma, the system prompt goes at the top of the first user turn, because Gemma has no system instruction.
-- **Model list**: AI Studio uses the live `/models` list, keeping only models that support `generateContent`. Vertex combines a built-in Gemini catalog with the publisher model list where a token can read it. **Test connection** still checks the key or token.
+## What it does
 
-## Installation
+- **Thinking.** The connection's **Reasoning effort** turns Gemini's thinking on, and the thought summary streams into Σ's **Thinking** fold. If a model doesn't offer the level you chose, it gets the next one up.
+- **Images** in a message are sent to the model.
+- **Samplers:** temperature, top P, top K, max output tokens, stop sequences, presence and frequency penalties, seed, and JSON mode.
+- **Safety filters** are off by default. You can pick "block none" or Google's defaults instead. A blocked prompt shows as an error.
+- **Braille JB spaces.** Some jailbreak prompts make Gemini write blank Braille characters (`⠀`) instead of spaces, which breaks word wrap and keyword triggers. The extension turns them back into spaces as the reply arrives: for Argon and Gemini 3+ models by default, or for all models, or never.
+- **The conversation is reshaped the way Gemini wants it:** system messages go into Gemini's system instruction, back-to-back turns from the same side are merged, and the conversation starts and ends on a user turn. Gemma has no system instruction, so for Gemma the system prompt goes at the top of the first message.
+- **Model list:** AI Studio shows the live list of models that can chat. Vertex shows a built-in Gemini list plus whatever your token can see.
 
-1. In **Settings > Extensions**, upload `google-ai.zip`, or copy the folder to `extensions/installed/google-ai/`.
-2. Restart the Project Σ server and switch **Google Gemini (AI Studio & Vertex AI)** on.
+## Install
+
+1. In Σ, open **Settings > Extensions**, paste `https://github.com/DJLegends1011/sigma-google-ai` and press **Install**, or download the zip from [Releases](https://github.com/DJLegends1011/sigma-google-ai/releases) and use **Install from a File**.
+2. Restart Σ (the connection kinds live in the server half), then switch **Google Gemini (AI Studio & Vertex AI)** on.
 3. In **Settings > AI**, add a connection of kind **Google AI Studio (Gemini API)** or **Google Vertex AI**.
+
+## What it reads, writes and sends
+
+**It has a server half** (code that runs on the computer hosting Σ). That half makes the requests to Google.
+
+- **Sends:** your prompts (the whole chat request Σ builds, images included) and your key or token go to Google: `generativelanguage.googleapis.com` for AI Studio, `aiplatform.googleapis.com` (or your region's `…-aiplatform.googleapis.com`) for Vertex. With a credentials JSON, it also asks `oauth2.googleapis.com` for access tokens. Nothing is sent anywhere else, and nothing is sent to the extension's author.
+- **Writes:** nothing but its own settings. Your key, token or JSON is stored by Σ with the connection, like any other connection's key.
+- **Reads:** the connection you set up and its own settings.
+
+## Licence
+
+GPL-3.0, see [LICENSE](LICENSE).
