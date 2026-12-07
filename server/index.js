@@ -32,18 +32,25 @@ const FINISH = {
 };
 const HARM_CATEGORIES = ['HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT'];
 // Gemini 2.x thinks to a token budget; later models to a named level
-const BUDGET = { low: 1024, medium: 8192, high: 24576 };
+const BUDGET = { none: 0, minimal: 512, low: 1024, medium: 8192, high: 24576 };
+// levels this host does not name map to the nearest it does
+const ALIAS = { xhigh: 'high', max: 'high' };
 const BUDGETED = /^gemini-2\./;
+const NO_THINKING_OFF = /^gemini-2\.5-pro/;
 // the levels a model knows, where it is not low, medium and high (ai.google.dev/gemini-api/docs/thinking)
 const LEVELS = [
     [/^gemini-3-pro-preview/, ['low', 'high']],
     [/^gemini-[\d.]+-flash-lite-image/, ['minimal', 'high']],
 ];
+// the models that take minimal (tried live 2026-11-25); Gemini 4, 3.7 and 3.8 Flash, 3.1 Pro and the -latest aliases refuse it, so elsewhere it is low
+const TAKES_MINIMAL = /flash-lite|image|^gemini-3-flash|^gemini-3\.[56]-flash/;
 // an effort a model lacks becomes the nearest it has, a step up first
-const levelFor = (model, effort) => {
+const levelFor = (model, picked) => {
+    const effort = picked === 'minimal' && !TAKES_MINIMAL.test(model) ? 'low' : picked;
     const known = LEVELS.find(([re]) => re.test(model))?.[1];
     if (!known || known.includes(effort)) return effort;
     const order = ['minimal', 'low', 'medium', 'high'];
+    if (!order.includes(effort)) return effort; // a custom word goes up as typed; Gemini refuses it and the Test shows that
     const at = order.indexOf(effort);
     return known.find(l => order.indexOf(l) > at) || known.at(-1);
 };
@@ -129,10 +136,18 @@ export function register(router, ctx) {
             // the thought summary is what the app keeps as the reply's reasoning
             reasoning: (r, gc) => {
                 if (NO_SYSTEM.test(model)) return;
-                const effort = BUDGET[r?.effort] ? r.effort : 'medium';
-                gc.thinkingConfig = BUDGETED.test(model)
-                    ? { includeThoughts: true, thinkingBudget: BUDGET[effort] }
-                    : { includeThoughts: true, thinkingLevel: levelFor(model, effort) };
+                const picked = String(r?.effort ?? '');
+                const effort = ALIAS[picked] || picked;
+                if (BUDGETED.test(model)) {
+                    // a token budget has no word to pass, so only a genuinely unknown word falls back to medium
+                    let budget = Object.hasOwn(BUDGET, effort) ? BUDGET[effort] : BUDGET.medium;
+                    // 2.5 Pro cannot switch thinking off; 128 is the least it takes
+                    if (budget === 0 && NO_THINKING_OFF.test(model)) budget = 128;
+                    gc.thinkingConfig = budget === 0 ? { thinkingBudget: 0 } : { includeThoughts: true, thinkingBudget: budget };
+                } else {
+                    // Gemini 3 cannot switch thinking off, so none is its lowest level
+                    gc.thinkingConfig = { includeThoughts: true, thinkingLevel: levelFor(model, effort === 'none' ? 'minimal' : effort || 'medium') };
+                }
             },
         };
     }

@@ -490,6 +490,16 @@ test('listModels: the documented Deferred list, checked by a free list read', as
     assert.equal(fake.log.at(-1).query.page_size, '1');
 });
 
+test('deferred thinking follows the main kinds\' rule: minimal only where a model takes it (levelFor)', async () => {
+    const { adapters, request } = boot({ deferredNotes: 'off' });
+    const d = adapters.get('vertex-deferred');
+    for (const [model, effort, level] of [['gemini-3.5-flash-lite', 'minimal', 'minimal'], ['gemini-4-argon', 'minimal', 'low'], ['gemini-4-argon', 'none', 'low'], ['gemini-3.8-flash', 'max', 'high']]) {
+        fake.plan.next = { polls: ['completed'] };
+        await d.chat({ id: 'p1', api_key: 'ya29.tok', base_url: `${fake.base}${ROOT}`, model }, request(DEFERRED_KIND, { messages: msgs, params: { reasoning: { effort } } }), new AbortController().signal);
+        assert.equal(fake.creates().at(-1).body.generation_config.thinking_level, level, `${model} ${effort}`);
+    }
+});
+
 test('deferred streaming through the adapter cleans Braille blanks like the other kinds', async () => {
     const { adapters, request } = boot({ brailleSpaces: 'all', deferredNotes: 'off' });
     const d = adapters.get('vertex-deferred');
