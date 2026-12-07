@@ -84,14 +84,24 @@ export function register(router, ctx) {
 
     // the adapter is handed no db, so the account's settings are read from the last request's
     const dbByProfile = new Map();
+    // the deferred kind's requests carry their account, so its settings come from that account's library
+    // even when another account holds a connection with the same id
+    const dbByAccount = new Map();
     let lastDb = null;
     ctx.hooks.add('llm.request', (req, facts) => {
         if (facts?.db) {
             lastDb = facts.db;
             if (facts.profileId) dbByProfile.set(facts.profileId, facts.db);
+            if (facts.db.name) dbByAccount.set(sha(facts.db.name).slice(0, 32), facts.db);
         }
         return markProbe(req, facts);
     });
+    // a deferred profile bound to the account its request came from (read by accountSettings)
+    const ACCOUNT_OF = Symbol('account');
+    const bound = (profile, req) => {
+        const account = markOf(req).account;
+        return account ? { ...profile, [ACCOUNT_OF]: account } : profile;
+    };
 
     // STOPGAP: an adapter is told neither why it is called nor for which account. The request filter
     // marks a deferred-kind request with one key, which reaches the adapter unchanged
@@ -109,7 +119,8 @@ export function register(router, ctx) {
     const readProbe = (req) => markOf(req).probe === true;
 
     function accountSettings(profile) {
-        const db = (profile?.id && dbByProfile.get(profile.id)) || lastDb;
+        const db = (profile?.[ACCOUNT_OF] && dbByAccount.get(profile[ACCOUNT_OF]))
+            || (profile?.id && dbByProfile.get(profile.id)) || lastDb;
         if (!db) return { ...DEFAULTS };
         try {
             return {
@@ -578,12 +589,14 @@ export function register(router, ctx) {
         capabilities: { streaming: true, json: false, reasoning: true, vision: true, deferred: true },
         paramTable: deferredParams('', null),
 
-        async chat(profile, req, signal) {
+        async chat(raw, req, signal) {
+            const profile = bound(raw, req);
             if (readProbe(req)) return probeAnswer(profile, req, signal);
             return runner.chat(profile, prepareDeferred(profile, req), signal);
         },
 
-        async *chatStream(profile, req, signal) {
+        async *chatStream(raw, req, signal) {
+            const profile = bound(raw, req);
             if (readProbe(req)) {
                 const out = await probeAnswer(profile, req, signal);
                 yield { text: out.content };

@@ -406,7 +406,8 @@ function boot(settings = {}, { folder = null } = {}) {
     const ctx = {
         llm: { kit: KIT, registerAdapter: (a) => { adapters.set(a.kind, a); return () => {}; } },
         hooks: { add: (name, fn) => { hooks.push({ name, fn }); } },
-        setting: (_db, key) => store[key],
+        // a library of its own settings (db.settings) wins, as a second account's would
+        setting: (db, key) => (db?.settings && key in db.settings ? db.settings[key] : store[key]),
         ...(folder ? { files: { shared: () => folder } } : {}),
     };
     register({}, ctx);
@@ -588,6 +589,28 @@ test('isolation: two service accounts differ, but a re-pasted access token for t
     const m2 = words();
     const mk2 = (api_key) => ({ adapter: d, profile: { id: 'p1', api_key, base_url: base, model: 'gemini-4-argon' }, req: request(DEFERRED_KIND, { messages: m2, params: {} }) });
     assert.equal(await sameWordsTwice(mk2(sa('one@proj.iam.gserviceaccount.com')), mk2(sa('two@proj.iam.gserviceaccount.com'))), 2);
+});
+
+test('isolation: two accounts with the same connection id each use their own settings (project)', async () => {
+    const { adapters, request } = boot(fast);
+    const d = adapters.get('vertex-deferred');
+    const realFetch = globalThis.fetch;
+    const urls = [];
+    globalThis.fetch = (url, init) => { urls.push(String(url)); return realFetch(String(url).replace('https://aiplatform.googleapis.com', fake.base).replace(/\/v1\/projects\/[^/]+\/locations\/global\//, `${ROOT}/`), init); };
+    const profile = { id: 'same-uuid', api_key: 'ya29.tok', base_url: '', model: 'gemini-4-argon' };
+    const alice = { name: 'D:/data/alice/library.db', settings: { vertexProject: 'alice-proj' } };
+    const bob = { name: 'D:/data/bob/library.db', settings: { vertexProject: 'bob-proj' } };
+    try {
+        // both requests pass the filter before either reaches Google, as two accounts' concurrent calls do
+        const ra = request(DEFERRED_KIND, { messages: words(), params: {} }, { db: alice, profileId: 'same-uuid' });
+        const rb = request(DEFERRED_KIND, { messages: words(), params: {} }, { db: bob, profileId: 'same-uuid' });
+        fake.plan.next = { polls: ['completed'] };
+        await d.chat(profile, ra, new AbortController().signal);
+        fake.plan.next = { polls: ['completed'] };
+        await d.chat(profile, rb, new AbortController().signal);
+    } finally { globalThis.fetch = realFetch; }
+    const creates = urls.filter(u => /\/interactions$/.test(u));
+    assert.deepEqual(creates.map(u => u.match(/projects\/([^/]+)/)[1]), ['alice-proj', 'bob-proj']);
 });
 
 // ---- restart recovery ----

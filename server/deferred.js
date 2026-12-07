@@ -320,7 +320,8 @@ export function createDeferredRunner(deps) {
         if (opts.onStop !== 'cancel') return;
         for (const [k, j] of [...jobs]) {
             if (!j.restored || k === currentKey || j.attached > 0 || j.profileId !== String(profile?.id ?? '') || j.scope !== scope) continue;
-            drop(k, j);
+            // another request may have settled it meanwhile
+            if (!drop(k, j)) continue;
             log(`cancelling ${j.id}, left from before the restart`);
             await cancelQuietly(profile, j.id);
         }
@@ -451,6 +452,8 @@ export function createDeferredRunner(deps) {
             job = fresh;
         }
         job.attached++;
+        // a live request owns it now: from here it is settled like any other turn, not as a leftover
+        job.restored = false;
         let finished = false;
         const state = { text: '', reasoning: '', lastEventId: null };
         try {
