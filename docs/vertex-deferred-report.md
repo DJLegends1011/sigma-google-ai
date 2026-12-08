@@ -1,6 +1,6 @@
 # Vertex AI Deferred tier for `google-ai`: compatibility report and design notes
 
-Branch `feature/vertex-deferred`, target `v1.1.0`. Written 2026-12-07 against Project Σ 1.5.0 (`a5b37f9`, extension API `'2.12'`) and Google's documentation as last updated 2026-12-03/05. Every Σ claim below names the file it comes from; every Google claim names the page. Anything not confirmed by a document or by running code is marked **unverified**.
+Branch `feature/vertex-deferred`, released as `v1.1.0`. Sections 1-8 are the design as built; 9-12 are the live findings, which correct earlier expectations where they differ (live answers name no tier on create, Google skips `queued`, latency is the queue's). Written 2026-12-07 against Project Σ 1.5.0 (`a5b37f9`, extension API `'2.12'`) and Google's documentation as last updated 2026-12-03/05. Every Σ claim below names the file it comes from; every Google claim names the page. Anything not confirmed by a document or by running code is marked **unverified**.
 
 Sources:
 
@@ -109,7 +109,7 @@ Limitations a Prompt Ledger must know:
 
 ## 7. Remaining issues and what a live test should settle
 
-1. **Express-mode keys with the Deferred tier** (unverified, §2). Live test: one tiny request with an Express key, with and without a project set.
+1. **Express-mode keys with the Deferred tier** (still unverified; OAuth via a gcloud `authorized_user` JSON is proven live, §9-12). Live test: one tiny request with an Express key, with and without a project set.
 2. **Safety settings on Vertex Interactions** (unverified). Live test: does a create with `safety_settings` answer 200, and does `off` change refusals?
 3. **`service_tier` echo on create** (documented, not observed). If absent live, decision 1 needs revisiting with you, not silently relaxed.
 4. **`Api-Revision: 2026-05-20`** is pinned because [REF]'s examples send it and its shapes are what the parser reads; [DT]'s samples send none. A live answer confirms both shapes match.
@@ -191,8 +191,8 @@ Findings:
 **The actual goal** is to use the Deferred tier's 50% discount for roleplay chats in Σ. What the live runs say about that:
 
 - **It works in a normal chat.** Replies stream into the chat, are stored with their usage, and Stop cancels them. No special workflow is needed.
-- **Latency decides the model.** Flash-Lite answered in under 3 s. Argon took 6 min 39 s for a one-word reply, almost all of it waiting at Google. Two samples are too few to predict, and Google promises only 95% within 24 hours, but on this evidence Argon on Deferred suits slow-paced RP (send a turn, come back later), not back-and-forth chat. Flash models are the better fit for interactive RP on this tier.
-- **No visible thinking.** Google returned no thought summaries for either model, so the Thinking fold stays empty apart from status lines.
+- **Latency is the queue's, not the model's** (updated by §12): Argon took 6 min 39 s in §10 and 10 s in §12; Neon took 11 minutes for three words. Google promises only 95% within 24 hours. Plan for anything from seconds to many minutes per reply, which suits send-a-turn-and-come-back RP.
+- **Thinking visibility** (updated by §12): Neon and 3.8 Flash stream thought summaries; Argon, Carbon and Hydrogen did no thinking at low effort, so showed none; higher efforts are untested.
 - **Swipes and regenerates are separate billed requests** at the Deferred rate. A regenerate of the same unchanged prompt while the first is still running joins it instead of paying twice.
 - **Cost:** half the Standard rate for input, output and thinking. Implicit caching stacks with it, but a long queue wait can let the cached prefix expire, so long chats may see less caching than on Standard.
 
@@ -210,4 +210,10 @@ Same prompt (a short RP opener), low thinking, 512 output tokens, the throwaway 
 
 - **Latency is the queue, not the model.** Argon took 6 min 39 s in §10 and 10 s here; a 3-word Neon reply took 11 minutes. One sample per model says nothing about a model's speed on this tier.
 - **Thought summaries do come through** for Neon and 3.8 Flash (they streamed into the Thinking fold). Argon, Carbon and Hydrogen reported no thinking tokens at low effort, so there was nothing to summarise; whether they summarise at higher effort is untested.
+
+## 13. Status at merge (v1.1.0)
+
+- **Proven live:** OAuth (gcloud JSON) credentials; create, tier confirmation from the stored record, streaming, completion and usage through Σ's chat route; six models (3.5 Flash-Lite, 3.8 Flash, 4 Argon, Carbon, Hydrogen, Neon), every turn confirmed `deferred` by Google; a 6.6- and an 11-minute wait held by heartbeats.
+- **Proven with fakes only:** cancel while queued or running, restart recovery, duplicate joining and isolation, failure statuses, 404, network and 5xx handling (52 tests, of them 8 against a real headless Σ).
+- **Open:** Express keys; safety settings' effect; thought summaries at higher efforts on Argon/Carbon/Hydrogen; a heartbeat-independent keep-alive (ask Reaper); the "running" note shows while Google may still be waiting for capacity, since Google's status does not tell the two apart.
 
