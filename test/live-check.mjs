@@ -70,10 +70,15 @@ async function main() {
             params: { maxTokens: MAX_TOKENS, temperature: 0, reasoning: { effort: 'minimal' } },
         }, { signal: ac.signal });
         step('the request was accepted', resp.ok, { status: resp.status });
-        const reader = resp.body.getReader();
+        if (!resp.ok) {
+            // the error Sigma answers before a stream opens is JSON, not SSE
+            const body = await resp.text().catch(() => '');
+            try { error = JSON.parse(body); } catch { error = { message: body.slice(0, 500) }; }
+        }
+        const reader = resp.ok ? resp.body.getReader() : null;
         const dec = new TextDecoder();
         let buf = '';
-        for (;;) {
+        while (reader) {
             const { value, done: end } = await reader.read();
             if (end) break;
             buf += dec.decode(value, { stream: true });
