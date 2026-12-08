@@ -196,3 +196,18 @@ Findings:
 - **Swipes and regenerates are separate billed requests** at the Deferred rate. A regenerate of the same unchanged prompt while the first is still running joins it instead of paying twice.
 - **Cost:** half the Standard rate for input, output and thinking. Implicit caching stacks with it, but a long queue wait can let the cached prefix expire, so long chats may see less caching than on Standard.
 
+## 12. Five-model benchmark (2026-12-08, approved, one request each, run in parallel, no retry)
+
+Same prompt (a short RP opener), low thinking, 512 output tokens, the throwaway "Deferred Test" card. Each ran on a temporary copy of the `Vertex test` connection, deleted afterwards. The card says the character "answers in one short word", so every reply was one word: **this measured latency, tokens and thinking visibility, not RP quality.**
+
+| Model | Total | First text | In / out / thinking | Tier | Thought summary shown |
+|---|---|---|---|---|---|
+| gemini-4-argon | 10.0 s | 7.0 s | 600 / 6 / 0 | deferred | no |
+| gemini-4-hydrogen | 11.3 s | 2.4 s | 603 / 3 / 0 | deferred | no |
+| gemini-3.8-flash | 67.0 s | 60.4 s | 559 / 2 / 201 | deferred | **yes** |
+| gemini-4-carbon | 336.6 s | 332.9 s | 600 / 6 / 0 | deferred | no |
+| gemini-4-neon | 682.8 s | 682.3 s | 603 / 3 / 227 | deferred | **yes** |
+
+- **Latency is the queue, not the model.** Argon took 6 min 39 s in §10 and 10 s here; a 3-word Neon reply took 11 minutes. One sample per model says nothing about a model's speed on this tier.
+- **Thought summaries do come through** for Neon and 3.8 Flash (they streamed into the Thinking fold). Argon, Carbon and Hydrogen reported no thinking tokens at low effort, so there was nothing to summarise; whether they summarise at higher effort is untested.
+

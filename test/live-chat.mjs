@@ -16,6 +16,7 @@ const MAX_TOKENS = Math.max(1, Math.min(8192, Number(opt('max-tokens', '32')) ||
 const WAIT_MS = Math.max(1, Number(opt('wait-minutes', '30')) || 30) * 60000;
 const EFFORT = opt('effort', 'minimal');
 const MODEL = opt('model', 'gemini-3.5-flash-lite');
+const PROMPT = opt('prompt', 'Reply with exactly one word: ok');
 const sigmaDir = [process.env.SIGMA_DIR, 'D:/ProjectSigma-main'].filter(Boolean).find(p => fs.existsSync(path.join(p, 'server/lib/png-card.js')));
 const { writeCardChunks } = await import(pathToFileURL(path.join(sigmaDir, 'server/lib/png-card.js')).href);
 const { basePng } = await import(pathToFileURL(path.join(sigmaDir, 'tools/extension-kit/index.mjs')).href);
@@ -41,7 +42,7 @@ if (!ch) {
 const chat = await json(`/characters/${ch.id}/chats`, 'POST', {});
 const chatId = chat.id || chat.chat?.id;
 await json(`/chats/${chatId}`, 'PATCH', { profileId: p.id });
-await json(`/chats/${chatId}/messages`, 'POST', { mes: 'Reply with exactly one word: ok' });
+await json(`/chats/${chatId}/messages`, 'POST', { mes: PROMPT });
 out.characterId = ch.id;
 out.chatId = chatId;
 console.log(`chat ready: character "Deferred Test", chat ${chatId}, connection ${p.name}`);
