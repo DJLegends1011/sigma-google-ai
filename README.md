@@ -32,6 +32,8 @@ What the Deferred kind can't do that the other two can:
 - **Safety settings** are sent, but Google's Interactions reference for Vertex doesn't list them (only the SDK's types do), so whether "Off" takes effect there is not confirmed yet.
 - **Restarting Σ while a request waits.** Σ remembers the request (a list of interaction ids in the extension's own data folder, with no prompt, reply or key in it). Sending the same request again after the restart picks it up instead of paying twice. With Stop set to cancel, a leftover that you don't send again is cancelled the next time you use that connection; until then it keeps running at Google and may be billed.
 
+**For roleplay:** this tier is meant for saving money, not speed. In testing (2026-12-07), Gemini 3.5 Flash-Lite answered in about 3 seconds, while Gemini 4 Argon took over 6 minutes for a one-word reply, almost all of it waiting in Google's queue. Flash models suit live back-and-forth RP; Argon suits slow-paced chats where you send a turn and come back later. Every swipe or regenerate is its own (half-price) request, and no thought summary was shown for either model.
+
 Settings for this kind (in **Settings > Extensions > Google Gemini**): how soon Σ first checks on a queued request and the longest wait between checks, what Stop does, whether queue status shows in the Thinking fold, and whether a running reply streams.
 
 ## What it does

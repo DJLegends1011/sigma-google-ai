@@ -184,3 +184,15 @@ Findings:
 - **No thought summaries**, although `thinking_summaries: "auto"` is sent: the `thought` step carries only a `signature`, for both models, and Argon reports no `total_thought_tokens`. The Thinking fold shows only the extension's status lines.
 - **The SSE stream stayed silent** during Argon's wait (9 heartbeats kept Σ's connection alive); the text arrived at the end.
 
+## 11. Context and what it means for roleplay
+
+**How this work was directed.** Several of the task briefs in this branch (the original spec, the investigation and verification checklists) were drafted by a second LLM the user was discussing the Deferred tier with, then passed on as user messages. Every billable request was still approved by the user directly. The engineering decisions and findings above stand on their own evidence (code, tests, Google's docs and live answers), not on who wrote the brief.
+
+**The actual goal** is to use the Deferred tier's 50% discount for roleplay chats in Σ. What the live runs say about that:
+
+- **It works in a normal chat.** Replies stream into the chat, are stored with their usage, and Stop cancels them. No special workflow is needed.
+- **Latency decides the model.** Flash-Lite answered in under 3 s. Argon took 6 min 39 s for a one-word reply, almost all of it waiting at Google. Two samples are too few to predict, and Google promises only 95% within 24 hours, but on this evidence Argon on Deferred suits slow-paced RP (send a turn, come back later), not back-and-forth chat. Flash models are the better fit for interactive RP on this tier.
+- **No visible thinking.** Google returned no thought summaries for either model, so the Thinking fold stays empty apart from status lines.
+- **Swipes and regenerates are separate billed requests** at the Deferred rate. A regenerate of the same unchanged prompt while the first is still running joins it instead of paying twice.
+- **Cost:** half the Standard rate for input, output and thinking. Implicit caching stacks with it, but a long queue wait can let the cached prefix expire, so long chats may see less caching than on Standard.
+
