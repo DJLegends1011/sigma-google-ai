@@ -150,7 +150,7 @@ test('streaming: notes, then live thought and text deltas, nothing sent twice, u
     assert.deepEqual(evs[0], {}, 'an event at once keeps Sigma waiting through the queue');
     assert.equal(textOf(evs), 'Ann slams the mug down.');
     assert.match(reasoningOf(evs), /^Deferred tier: queued at Google \(interaction v1_fake_\d+\)/);
-    assert.match(reasoningOf(evs), /Deferred tier: running\.\n\nWeighing the scene\.$/);
+    assert.match(reasoningOf(evs), /Deferred tier: running \(interaction v1_fake_\d+\)\.\n\nWeighing the scene\.$/);
     assert.equal(evs.filter(e => e.text).length, 2, 'the final poll adds nothing already streamed');
     const done = doneOf(evs);
     assert.equal(done.finishReason, 'stop');
@@ -370,6 +370,15 @@ test('the log wrapper scrubs every line, including a key cut off before its END 
     const all = lines.join('\n');
     assert.ok(!/MIIEvQ/.test(all), all);
     assert.match(all, /<redacted key>/);
+});
+
+test('usage names the tier only as Google\'s final record does; a record without one reads "unreported"', async () => {
+    const { runner } = runnerFor({ notes: false });
+    fake.plan.next = { polls: ['completed'] };
+    assert.equal((await runner.chat(profile, prepared(), new AbortController().signal)).usage.service_tier, 'deferred');
+    // confirmed at create (the answer named it), but the final record leaves it out
+    fake.plan.next = { polls: ['completed'], recordTier: undefined };
+    assert.equal((await runner.chat(profile, prepared(), new AbortController().signal)).usage.service_tier, 'unreported');
 });
 
 test('a cancel answered 409 is logged as already finished, not as cancelled', async () => {

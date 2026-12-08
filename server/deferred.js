@@ -500,7 +500,7 @@ export function createDeferredRunner(deps) {
         if (status === 'queued') {
             return `Deferred tier: queued at Google (interaction ${job.id}). A reply can take minutes or hours.${opts.onStop === 'cancel' ? ' Stop cancels it, free of charge while it is still queued.' : ''}\n\n`;
         }
-        if (status === 'in_progress') return 'Deferred tier: running.\n\n';
+        if (status === 'in_progress') return `Deferred tier: running (interaction ${job.id}).\n\n`;
         return '';
     }
 
@@ -629,7 +629,9 @@ export function createDeferredRunner(deps) {
         if (restReasoning) yield { reasoning: restReasoning };
         const cleaned = restText ? clean(restText) : '';
         if (cleaned) yield { text: cleaned };
-        const usage = deferredUsage(it.usage, it.service_tier || 'deferred');
+        // the tier as Google's final record names it, never assumed: a record without one says so
+        const t = tierOf(it);
+        const usage = deferredUsage(it.usage, t === null ? 'unreported' : t);
         yield { done: { finishReason: FINISH[status], ...(usage ? { usage } : {}) } };
     }
 
