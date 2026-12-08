@@ -374,7 +374,7 @@ export function createDeferredRunner(deps) {
             const resp = await fetchUpstream(profile, 'POST', `/interactions/${encodeURIComponent(id)}/cancel`, '', signal);
             // 409: already final, nothing to stop (and if it completed, it was billed)
             if (resp.status === 409) log(`cancel of ${id}: it had already finished (409), so nothing was stopped`);
-            else if (!resp.ok) log(`cancel of ${id} answered ${resp.status}: ${redactText((await boundedErrorText(resp)).slice(0, 300))}`);
+            else if (!resp.ok) log(`cancel of ${id} answered ${resp.status}: ${redactText(await boundedErrorText(resp)).slice(0, 300)}`);
             else log(`cancelled ${id}`);
         } catch (err) {
             log(`cancel of ${id} failed: ${err?.message || err}`);
