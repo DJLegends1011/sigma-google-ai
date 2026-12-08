@@ -294,6 +294,10 @@ test('never another tier: a create answer naming another tier, or no tier that t
         [{ tier: undefined, recordTier: undefined }, /named no tier and the stored interaction says null/],
         [{ tier: undefined, recordTier: 'standard' }, /named no tier and the stored interaction says "standard"/],
         [{ tier: undefined, getErrors: [{ status: 500, body: { error: { message: 'down' } } }] }, /could not be read back/],
+        [{ tier: ['deferred'] }, /answer said service_tier \["deferred"\]/],
+        [{ tier: 'Deferred' }, /answer said service_tier "Deferred"/],
+        [{ tier: 'service_tier_deferred_x' }, /service_tier_deferred_x/],
+        [{ tier: undefined, recordId: 'v1_some_other' }, /named no tier and the stored interaction says "deferred"/],
     ];
     for (const [step, re] of cases) {
         fake.plan.next = step;
@@ -340,6 +344,32 @@ test('diagnostic log: upstream statuses and bodies, state changes, failures; nev
     assert.match(all, /in_progress -> completed/);
     assert.match(all, /request failed: .*caller lacks/);
     assert.ok(!/AIzaSyFAKE|ya29\.secret|secret prompt/.test(all), all);
+});
+
+test('create accepted (200) but its answer breaks off: never retryable, never sent again', async () => {
+    fake.plan.next = { createBodyDrop: true };
+    const creates = fake.creates().length;
+    const lines = [];
+    const { runner } = runnerFor({}, { log: (l) => lines.push(l) });
+    await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => {
+        assert.equal(err.retryable, false);
+        assert.equal(err.kind, 'network');
+        assert.match(err.message, /accepted the Deferred request but its answer broke off/);
+        return true;
+    });
+    assert.equal(fake.creates().length, creates + 1);
+    assert.equal(runner.jobs.size, 0);
+    assert.ok(lines.some(l => /its body could not be read/.test(l)));
+});
+
+test('the log wrapper scrubs every line, including a key cut off before its END marker', async () => {
+    const lines = [];
+    const { runner } = runnerFor({}, { log: (l) => lines.push(l) });
+    fake.plan.next = { createError: { status: 400, body: { error: { message: 'bad -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC' + 'A'.repeat(600) } } } };
+    await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal));
+    const all = lines.join('\n');
+    assert.ok(!/MIIEvQ/.test(all), all);
+    assert.match(all, /<redacted key>/);
 });
 
 test('a cancel answered 409 is logged as already finished, not as cancelled', async () => {

@@ -163,10 +163,13 @@ export function failureText(interaction) {
 const thoughtDelta = (delta) => textsOf(delta?.content);
 
 /** The tier an answer names, normalised ('deferred', 'SERVICE_TIER_DEFERRED' -> 'deferred'), or null when it names none. */
+// the exact spellings of the Deferred tier: the Interactions API's own, and the proto enum name
+const DEFERRED_SPELLINGS = new Set(['deferred', 'SERVICE_TIER_DEFERRED']);
 export function tierOf(answer) {
     const raw = rawTier(answer);
     if (raw == null || raw === '') return null;
-    return String(raw).toLowerCase().replace(/^service_tier_/, '');
+    if (typeof raw !== 'string') return `not a tier: ${JSON.stringify(raw)}`;
+    return DEFERRED_SPELLINGS.has(raw) ? 'deferred' : raw;
 }
 const rawTier = (answer) => (answer && typeof answer === 'object' ? (answer.service_tier ?? answer.serviceTier ?? null) : null);
 
@@ -178,7 +181,7 @@ export function redactText(text) {
         .replace(/\bAQ\.[\w.-]+/g, 'AQ.<redacted>')
         .replace(/(key=)[^&\s"]+/gi, '$1<redacted>')
         .replace(/(Bearer\s+)[\w.-]+/gi, '$1<redacted>')
-        .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '<redacted key>');
+        .replace(/-----BEGIN [^-]+-----[\s\S]*?(-----END [^-]+-----|$)/g, '<redacted key>');
 }
 
 /** One line about an interaction for the log: id, status, tier as named, model, field names; no text. */
@@ -197,7 +200,7 @@ export function redactInteraction(value, depth = 0) {
     if (typeof value !== 'object') return value;
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-        if ((k === 'text' || k === 'data' || k === 'signature') && typeof v === 'string') out[k] = `<${v.length} chars>`;
+        if (['text', 'data', 'signature', 'system_instruction'].includes(k) && typeof v === 'string') out[k] = `<${v.length} chars>`;
         else if (k === 'input' && typeof v === 'string') out[k] = `<${v.length} chars>`;
         else out[k] = redactInteraction(v, depth + 1);
     }
@@ -232,7 +235,8 @@ export function createDeferredRunner(deps) {
     const now = deps.now || (() => Date.now());
     const heartbeatMs = deps.heartbeatMs || HEARTBEAT_MS;
     const silentMs = deps.silentMs || STREAM_SILENT_MS;
-    const log = deps.log || (() => {});
+    // every line is scrubbed here, whatever a call site passes
+    const log = deps.log ? (line) => deps.log(redactText(line)) : () => {};
     // one entry per request in flight (or finished with nobody there to take it), by the request's
     // fingerprint: the same request again joins it instead of queueing (and paying for) a second turn
     const jobs = new Map();
@@ -297,7 +301,7 @@ export function createDeferredRunner(deps) {
         }
         if (!resp.ok) {
             const text = await boundedErrorText(resp);
-            log(`create answered ${resp.status}: ${redactText(text.slice(0, 500))}`);
+            log(`create answered ${resp.status}: ${redactText(text).slice(0, 500)}`);
             const err = hinted(classifyUpstream(resp, text));
             // a 408 or 5xx may come after Google queued the turn: Sigma's own retry would queue (and bill) a
             // second one. No create is ever resent by Sigma: a billable submission is the user's to repeat,
@@ -310,7 +314,15 @@ export function createDeferredRunner(deps) {
             err.retryable = false;
             throw err;
         }
-        const data = await readJsonBody(resp, signal);
+        // Google has accepted the create once it answers 200: a body that breaks off or times out now must
+        // never reach Sigma as retryable, or Sigma would submit (and bill) a second turn
+        let data;
+        try {
+            data = await readJsonBody(resp, signal);
+        } catch (err) {
+            log(`create answered ${resp.status}, but its body could not be read: ${err?.name || ''} ${err?.message || err}`);
+            throw new LlmError('network', 'Google accepted the Deferred request but its answer broke off, so its id is not known. It may be queued (and billed when it runs); it was not sent again. Send it again yourself only if no reply turns up', { retryable: false });
+        }
         log(`create answered ${resp.status}: ${describe(data)}`);
         if (!data?.id) throw new LlmError('upstream', 'Google answered the Deferred request without an interaction id');
         // Every request asks for the Deferred tier; it runs only once Google confirms it, and anything
@@ -327,7 +339,7 @@ export function createDeferredRunner(deps) {
             } catch (err) {
                 log(`create named no tier, and reading ${data.id} back failed: ${redactText(err?.message || err)}`);
             }
-            if (tierOf(record) === 'deferred') return { ...data, status: record.status || data.status };
+            if (record?.id === data.id && tierOf(record) === 'deferred') return { ...data, status: record.status || data.status };
         }
         await cancelQuietly(profile, data.id);
         const seen = said !== null ? `the answer said service_tier ${JSON.stringify(rawTier(data))}`
@@ -348,7 +360,7 @@ export function createDeferredRunner(deps) {
         const resp = await fetchUpstream(profile, 'GET', `/interactions/${encodeURIComponent(id)}`, undefined, signal);
         if (!resp.ok) {
             const text = await boundedErrorText(resp);
-            log(`poll of ${id} answered ${resp.status}: ${redactText(text.slice(0, 300))}`);
+            log(`poll of ${id} answered ${resp.status}: ${redactText(text).slice(0, 300)}`);
             throw classifyUpstream(resp, text);
         }
         const data = await readJsonBody(resp, signal);
@@ -652,11 +664,11 @@ export function createDeferredRunner(deps) {
             try {
                 resp = await fetch(url, { method: 'GET', headers: merged, signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS) });
             } catch (err) {
-                return { httpStatus: null, error: String(err?.message || err) };
+                return { httpStatus: null, error: redactText(err?.message || err) };
             }
             const text = await resp.text().catch(() => '');
             let body = null;
-            try { body = JSON.parse(text); } catch { body = text.slice(0, 2000); }
+            try { body = JSON.parse(text); } catch { body = redactText(text).slice(0, 2000); }
             return { httpStatus: resp.status, revisionSent: merged['api-revision'] ?? null, body: redactInteraction(body) };
         },
         /** A request Sigma will not wait for (Test): reads the interaction list, which bills nothing. */

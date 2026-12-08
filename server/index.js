@@ -79,8 +79,8 @@ const INFLIGHT_FILE = 'deferred-inflight.json';
 const sha = (text) => createHash('sha256').update(String(text)).digest('hex');
 const ARGON_OR_NEWER = /argon|gemini-[3-9]/i;
 
-// the last registered Deferred runner, for test/diagnose.mjs (read-only diagnosis outside Sigma)
-export const diagnostics = { runner: null };
+// the last registered Deferred runner's read-only inspect (a GET), for test/diagnose.mjs; nothing else
+export const diagnostics = { inspect: null };
 
 export function register(router, ctx) {
     const { LlmError, classifyUpstream, boundedErrorText, networkError, readJsonBody, parseSse, translateParams } = ctx.llm.kit;
@@ -555,13 +555,14 @@ export function register(router, ctx) {
         save: (list) => (list.length ? shared.writeJson(INFLIGHT_FILE, list) : shared.remove(INFLIGHT_FILE)),
     } : null;
 
-    const runner = diagnostics.runner = createDeferredRunner({
+    const runner = createDeferredRunner({
         kit: ctx.llm.kit,
         endpoint: (profile, path, signal) => deferredDoor.endpoint(profile, path, signal),
         options: deferredOptions,
         store: inflightStore,
         log: (line) => console.log(`[google-ai] deferred: ${line}`),
     });
+    diagnostics.inspect = (profile, id, opts) => runner.inspect(profile, id, opts);
 
     function prepareDeferred(profile, req) {
         const model = modelId(req.model || profile.model);

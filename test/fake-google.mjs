@@ -66,6 +66,13 @@ export async function startFakeGoogle() {
                 if (step.createError) return send(res, step.createError.status, step.createError.body, step.createError.headers);
                 if (step.createHang) { req.socket.destroy(); return; }
                 if (step.createDelayMs) await new Promise(r => setTimeout(r, step.createDelayMs));
+                // accepted, then the answer breaks off mid-body
+                if (step.createBodyDrop) {
+                    res.writeHead(200, { 'content-type': 'application/json', 'content-length': '400' });
+                    res.write('{"id":"v1_fake_cut","sta');
+                    setTimeout(() => res.socket.destroy(), 10);
+                    return;
+                }
                 const newId = `v1_fake_${++seq}`;
                 const it = {
                     id: newId, polls: step.polls || ['queued', 'completed'], pollAt: 0, cancelled: false,
@@ -73,6 +80,7 @@ export async function startFakeGoogle() {
                     stream: step.stream || null, getErrors: [...(step.getErrors || [])], body,
                     // what the stored interaction says its tier is (undefined: the field is left out)
                     recordTier: 'recordTier' in step ? step.recordTier : 'deferred',
+                    recordId: step.recordId || null,
                 };
                 interactions.set(newId, it);
                 const tier = 'tier' in step ? step.tier : body?.service_tier;
@@ -117,7 +125,7 @@ export async function startFakeGoogle() {
             const st = statusOf(it);
             const final = !['queued', 'in_progress'].includes(st);
             return send(res, 200, {
-                id, model: it.body?.model, status: st, ...(it.recordTier !== undefined ? { service_tier: it.recordTier } : {}),
+                id: it.recordId || id, model: it.body?.model, status: st, ...(it.recordTier !== undefined ? { service_tier: it.recordTier } : {}),
                 ...(final && st !== 'cancelled' && st !== 'failed' ? it.final : { steps: [] }),
                 ...(final ? it.extra : {}),
             });

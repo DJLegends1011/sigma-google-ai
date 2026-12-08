@@ -39,7 +39,7 @@ for (const h of hooks) if (h.n === 'llm.request') h.fn({ messages: [], params: {
 
 for (const id of ids) {
     for (const [label, headers] of [['with Api-Revision (as the extension sends)', null], ['without Api-Revision (as the deferred-tier page sends)', { 'api-revision': null }]]) {
-        const out = await diagnostics.runner.inspect(profile, id, { headers });
+        const out = await diagnostics.inspect(profile, id, { headers });
         console.log(`\n=== ${id} ${label} ===`);
         console.log(JSON.stringify(out, null, 2));
     }
