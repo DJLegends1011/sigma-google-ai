@@ -300,11 +300,14 @@ export function createDeferredRunner(deps) {
             log(`create answered ${resp.status}: ${redactText(text.slice(0, 500))}`);
             const err = hinted(classifyUpstream(resp, text));
             // a 408 or 5xx may come after Google queued the turn: Sigma's own retry would queue (and bill) a
-            // second one. A 429 stays retryable: a rate-limited create was not accepted.
+            // second one. No create is ever resent by Sigma: a billable submission is the user's to repeat,
+            // so a 429 (not accepted) is final too, and says so.
             if (err.status === 408 || err.status >= 500) {
-                err.retryable = false;
                 err.message = `${err.message} (the Deferred request may or may not have been queued, so it was not sent again)`;
+            } else if (err.status === 429) {
+                err.message = `${err.message} (Google did not accept the Deferred request; it was not sent again)`;
             }
+            err.retryable = false;
             throw err;
         }
         const data = await readJsonBody(resp, signal);

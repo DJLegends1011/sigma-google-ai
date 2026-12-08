@@ -405,7 +405,7 @@ test('a poll that cannot reach Google is retried; after five it fails without ca
     assert.equal((await r2.runner.chat(profile, req, new AbortController().signal)).content, 'Ann slams the mug down.');
 });
 
-test('create: an unreachable Google is not retried (it may have queued), a 429 is retryable, a 400 names the usual causes', async () => {
+test('create: no failure is ever retryable (Sigma never resends a billable create); a 400 names the usual causes', async () => {
     fake.plan.next = { createHang: true };
     const creates = fake.creates().length;
     const { runner } = runnerFor();
@@ -418,7 +418,7 @@ test('create: an unreachable Google is not retried (it may have queued), a 429 i
     assert.equal(fake.creates().length, creates + 1);
 
     fake.plan.next = { createError: { status: 429, body: { error: { code: 'too_many_requests', message: 'slow down' } }, headers: { 'retry-after': '3' } } };
-    await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => err.retryable === true && err.kind === 'rate_limit' && err.retryAfterMs === 3000);
+    await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => err.retryable === false && err.kind === 'rate_limit' && /not sent again/.test(err.message));
 
     for (const status of [408, 503]) {
         fake.plan.next = { createError: { status, body: { error: { code: 'unavailable', message: 'try later' } } } };
