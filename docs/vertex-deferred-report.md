@@ -144,3 +144,24 @@ Limitations a Prompt Ledger must know:
 
 The three cases marked shared failed on the merged pre-change code (`a1522bf`) and pass now. Account isolation depends on the `llm.request` filter seeing `facts.db` with its `name` (better-sqlite3's file path; `server/db/database.js` `openDb`), the same undocumented route as the Test probe mark.
 
+## 9. First live request (2026-12-07): the 502, diagnosed without another billable call
+
+**What happened.** Two interactions were created on the `Vertex test` connection: one from a chat (gemini-4-argon) and one from `test/live-check.mjs` (gemini-3.5-flash-lite). Both reached Google and were accepted. Each create answer was rejected by the tier check, Σ answered 502, and Σ logged nothing (its error handler does not log an `LlmError`, `server/index.js` 317). The only console lines were `[google-ai] deferred: cancelled <id>` (read from the console window's buffer).
+
+**Google's own record of both, read back with a free GET** (`test/diagnose.mjs`, with and without `Api-Revision: 2026-05-20`, same answer):
+
+| Interaction | Model | Status | `service_tier` | Usage |
+|---|---|---|---|---|
+| `ChA0OTVj…` (chat) | gemini-4-argon | cancelled (while pending, so not billed [DT "Pricing"]) | `deferred` | `{}` |
+| `ChBmNmM4…` (live-check) | gemini-3.5-flash-lite | **completed**, reply "ok" | `deferred` | 7 in, 1 out, 8 total (billed at the Deferred rate) |
+
+So the requests were Deferred all along, and the tier check rejected a valid answer. The create answer named no `service_tier` (or named it in a form the old check didn't read), although [DT]'s sample create answer shows `"service_tier": "deferred"`. The second turn finished within about 2 s, before the cancel landed; the old code then logged a 409 ("already final") as `cancelled`.
+
+**Verified against the docs.** Endpoint `POST https://aiplatform.googleapis.com/v1/projects/{p}/locations/global/interactions`, OAuth bearer, body `model` + `input` + `service_tier: "deferred"` + `background: true` + `store: true` [DT "Create a deferred model call"], all as sent (`authorized_user` gcloud JSON with `quota_project_id`, so `x-goog-user-project` is sent too). [DT]'s samples send no `Api-Revision`; [REF]'s send `2026-05-20`. The GET answers are the same either way, so the revision is not the cause. Interaction ids live are `ChA…`, not the `v1_…` of every doc sample: another sign the live answer shape differs from the docs.
+
+**Express-mode keys.** [DT] documents only gcloud credentials and ADC; it never mentions API keys. [DG] supports Express keys for the Interactions API in general. Whether they work with `service_tier: "deferred"` remains unverified. OAuth (a gcloud `authorized_user` JSON) is now proven to work: Google accepted it, stored the turns as `deferred` and completed one. Switching credentials would not have changed this failure.
+
+**Fix (Deferred-only guarantee kept).** The create body is unchanged. The create answer is accepted when it names `deferred` (also the proto spelling `SERVICE_TIER_DEFERRED`, and `serviceTier`). An answer naming any other tier is cancelled and refused as before. An answer naming no tier is checked against Google's stored interaction with a GET (free): run only if that says `deferred`; otherwise, or if the read fails, cancel and refuse, never resend. Tested: `never another tier …` (5 refusal cases) and `the live case …`.
+
+**Diagnostic logging added** (Σ console, prefix `[google-ai] deferred:`): every create answer (HTTP status, and id / status / tier as named / model / field names, no text) or error body (status + 500 chars); the stored record when the tier was left out; poll errors with status and body; every state change (`queued -> in_progress -> completed`); every failure with its message (since Σ logs none); and cancels told apart (`cancelled`, `already finished (409)`, other status). Credentials are scrubbed from every line (`redactText`: `ya29.`, `AIza…`, `AQ.…`, `key=`, `Bearer`, PEM blocks), and prompt or reply text is never logged. Tested: `diagnostic log: …`, `a cancel answered 409 …`.
+

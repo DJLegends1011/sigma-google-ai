@@ -287,17 +287,69 @@ test('one request stopping does not cancel a turn another identical request is s
     assert.equal(fake.cancels().length, cancels);
 });
 
-test('never another tier: a create answer without service_tier "deferred" is cancelled and refused', async () => {
-    for (const tier of ['standard', undefined]) {
-        fake.plan.next = { tier };
+test('never another tier: a create answer naming another tier, or no tier that the stored record confirms, is cancelled and refused', async () => {
+    const cases = [
+        [{ tier: 'standard' }, /answer said service_tier "standard"/],
+        [{ tier: 'flex' }, /answer said service_tier "flex"/],
+        [{ tier: undefined, recordTier: undefined }, /named no tier and the stored interaction says null/],
+        [{ tier: undefined, recordTier: 'standard' }, /named no tier and the stored interaction says "standard"/],
+        [{ tier: undefined, getErrors: [{ status: 500, body: { error: { message: 'down' } } }] }, /could not be read back/],
+    ];
+    for (const [step, re] of cases) {
+        fake.plan.next = step;
         const cancels = fake.cancels().length;
+        const creates = fake.creates().length;
         const { runner } = runnerFor();
         await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), (err) => {
             assert.match(err.message, /did not confirm the Deferred tier/);
+            assert.match(err.message, re);
+            assert.equal(err.retryable, false);
             return true;
         });
-        assert.equal(fake.cancels().length, cancels + 1, `cancelled for ${tier}`);
+        assert.equal(fake.cancels().length, cancels + 1, `cancelled for ${JSON.stringify(step)}`);
+        assert.equal(fake.creates().length, creates + 1, 'never sent again');
     }
+});
+
+test('the live case: a create answer that names no tier runs once the stored interaction says "deferred" (a free GET)', async () => {
+    fake.plan.next = { tier: undefined, polls: ['queued', 'completed'] };
+    const cancels = fake.cancels().length;
+    const lines = [];
+    const { runner } = runnerFor({ notes: false }, { log: (l) => lines.push(l) });
+    const out = await runner.chat(profile, prepared(), new AbortController().signal);
+    assert.equal(out.content, 'Ann slams the mug down.');
+    assert.equal(out.usage.service_tier, 'deferred');
+    assert.equal(fake.cancels().length, cancels);
+    assert.ok(lines.some(l => /create named no tier; the stored interaction .* says: .*"service_tier":"deferred"/.test(l)), lines.join('\n'));
+    // the proto enum spelling is the same tier
+    fake.plan.next = { tier: 'SERVICE_TIER_DEFERRED', polls: ['completed'] };
+    assert.equal((await runner.chat(profile, prepared(), new AbortController().signal)).content, 'Ann slams the mug down.');
+});
+
+test('diagnostic log: upstream statuses and bodies, state changes, failures; never a credential or prompt text', async () => {
+    const lines = [];
+    const { runner } = runnerFor({ notes: false }, { log: (l) => lines.push(l) });
+    fake.plan.next = { createError: { status: 403, body: { error: { code: 'permission_denied', message: 'caller lacks aiplatform.interactions.create; key=AIzaSyFAKEFAKEFAKEFAKEFAKE00 Bearer ya29.secret' } } } };
+    await assert.rejects(runner.chat(profile, prepared('my secret prompt'), new AbortController().signal));
+    fake.plan.next = { polls: ['queued', 'in_progress', 'completed'] };
+    await runner.chat(profile, prepared('my secret prompt 2'), new AbortController().signal);
+    const all = lines.join('\n');
+    assert.match(all, /create answered 403: .*permission_denied/);
+    assert.match(all, /create answered 200: \{"id":"v1_fake_\d+","status":"queued","service_tier":"deferred"/);
+    assert.match(all, /queued -> in_progress/);
+    assert.match(all, /in_progress -> completed/);
+    assert.match(all, /request failed: .*caller lacks/);
+    assert.ok(!/AIzaSyFAKE|ya29\.secret|secret prompt/.test(all), all);
+});
+
+test('a cancel answered 409 is logged as already finished, not as cancelled', async () => {
+    const lines = [];
+    const { runner } = runnerFor({ notes: false }, { log: (l) => lines.push(l) });
+    // named another tier, but already final by the time the cancel lands (as the live test's turn was)
+    fake.plan.next = { tier: 'standard', polls: ['completed'] };
+    await assert.rejects(runner.chat(profile, prepared(), new AbortController().signal), /did not confirm/);
+    assert.ok(lines.some(l => /^cancel of v1_fake_\d+: it had already finished \(409\)/.test(l)), lines.join('\n'));
+    assert.ok(!lines.some(l => /^cancelled /.test(l)));
 });
 
 test('final statuses: failed, cancelled, requires_action and unknown are errors; incomplete and requires_continuation end as length', async () => {

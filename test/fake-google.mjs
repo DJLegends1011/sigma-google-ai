@@ -71,6 +71,8 @@ export async function startFakeGoogle() {
                     id: newId, polls: step.polls || ['queued', 'completed'], pollAt: 0, cancelled: false,
                     final: step.final || FINAL, finalStatus: step.finalStatus || 'completed', extra: step.extra || {},
                     stream: step.stream || null, getErrors: [...(step.getErrors || [])], body,
+                    // what the stored interaction says its tier is (undefined: the field is left out)
+                    recordTier: 'recordTier' in step ? step.recordTier : 'deferred',
                 };
                 interactions.set(newId, it);
                 const tier = 'tier' in step ? step.tier : body?.service_tier;
@@ -115,7 +117,7 @@ export async function startFakeGoogle() {
             const st = statusOf(it);
             const final = !['queued', 'in_progress'].includes(st);
             return send(res, 200, {
-                id, model: it.body?.model, status: st, service_tier: 'deferred',
+                id, model: it.body?.model, status: st, ...(it.recordTier !== undefined ? { service_tier: it.recordTier } : {}),
                 ...(final && st !== 'cancelled' && st !== 'failed' ? it.final : { steps: [] }),
                 ...(final ? it.extra : {}),
             });

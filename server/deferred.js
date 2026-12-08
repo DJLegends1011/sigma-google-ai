@@ -162,6 +162,48 @@ export function failureText(interaction) {
 
 const thoughtDelta = (delta) => textsOf(delta?.content);
 
+/** The tier an answer names, normalised ('deferred', 'SERVICE_TIER_DEFERRED' -> 'deferred'), or null when it names none. */
+export function tierOf(answer) {
+    const raw = rawTier(answer);
+    if (raw == null || raw === '') return null;
+    return String(raw).toLowerCase().replace(/^service_tier_/, '');
+}
+const rawTier = (answer) => (answer && typeof answer === 'object' ? (answer.service_tier ?? answer.serviceTier ?? null) : null);
+
+/** Credentials out of a line bound for a log. */
+export function redactText(text) {
+    return String(text)
+        .replace(/(ya29\.)[\w.-]+/g, '$1<redacted>')
+        .replace(/AIza[\w-]{20,}/g, 'AIza<redacted>')
+        .replace(/\bAQ\.[\w.-]+/g, 'AQ.<redacted>')
+        .replace(/(key=)[^&\s"]+/gi, '$1<redacted>')
+        .replace(/(Bearer\s+)[\w.-]+/gi, '$1<redacted>')
+        .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '<redacted key>');
+}
+
+/** One line about an interaction for the log: id, status, tier as named, model, field names; no text. */
+function describe(answer) {
+    if (!answer || typeof answer !== 'object') return `not an interaction (${typeof answer})`;
+    return redactText(JSON.stringify({
+        id: answer.id ?? null, status: answer.status ?? null, service_tier: rawTier(answer), model: answer.model ?? null,
+        fields: Object.keys(answer).sort(),
+    }));
+}
+
+/** An interaction for a log or a diagnosis: prompt and reply text replaced by their length. */
+export function redactInteraction(value, depth = 0) {
+    if (depth > 8 || value == null) return value;
+    if (Array.isArray(value)) return value.map(v => redactInteraction(v, depth + 1));
+    if (typeof value !== 'object') return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+        if ((k === 'text' || k === 'data' || k === 'signature') && typeof v === 'string') out[k] = `<${v.length} chars>`;
+        else if (k === 'input' && typeof v === 'string') out[k] = `<${v.length} chars>`;
+        else out[k] = redactInteraction(v, depth + 1);
+    }
+    return out;
+}
+
 // ---- the runner ----
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -254,7 +296,9 @@ export function createDeferredRunner(deps) {
             throw err;
         }
         if (!resp.ok) {
-            const err = hinted(classifyUpstream(resp, await boundedErrorText(resp)));
+            const text = await boundedErrorText(resp);
+            log(`create answered ${resp.status}: ${redactText(text.slice(0, 500))}`);
+            const err = hinted(classifyUpstream(resp, text));
             // a 408 or 5xx may come after Google queued the turn: Sigma's own retry would queue (and bill) a
             // second one. A 429 stays retryable: a rate-limited create was not accepted.
             if (err.status === 408 || err.status >= 500) {
@@ -264,13 +308,29 @@ export function createDeferredRunner(deps) {
             throw err;
         }
         const data = await readJsonBody(resp, signal);
+        log(`create answered ${resp.status}: ${describe(data)}`);
         if (!data?.id) throw new LlmError('upstream', 'Google answered the Deferred request without an interaction id');
-        // the tier is checked before anything is billed: a turn cancelled while queued costs nothing
-        if (data.service_tier !== 'deferred') {
-            await cancelQuietly(profile, data.id);
-            throw new LlmError('upstream', `Google did not confirm the Deferred tier for this request (service_tier: ${JSON.stringify(data.service_tier ?? null)}), so it was cancelled instead of running at another rate`);
+        // Every request asks for the Deferred tier; it runs only once Google confirms it, and anything
+        // else is cancelled (free while queued). The create answer may name the tier or leave it out (seen
+        // live 2026-12-07: left out, while the stored interaction said "deferred"); when it is left out,
+        // Google's own record of the interaction decides, read with a GET, which bills nothing.
+        const said = tierOf(data);
+        if (said === 'deferred') return data;
+        let record = null;
+        if (said === null) {
+            try {
+                record = await getInteraction(profile, data.id, AbortSignal.timeout(CANCEL_TIMEOUT_MS));
+                log(`create named no tier; the stored interaction ${data.id} says: ${describe(record)}`);
+            } catch (err) {
+                log(`create named no tier, and reading ${data.id} back failed: ${redactText(err?.message || err)}`);
+            }
+            if (tierOf(record) === 'deferred') return { ...data, status: record.status || data.status };
         }
-        return data;
+        await cancelQuietly(profile, data.id);
+        const seen = said !== null ? `the answer said service_tier ${JSON.stringify(rawTier(data))}`
+            : record ? `the answer named no tier and the stored interaction says ${JSON.stringify(rawTier(record) ?? null)}`
+                : 'the answer named no tier and the interaction could not be read back';
+        throw new LlmError('upstream', `Google did not confirm the Deferred tier for this request (${seen}), so it was cancelled instead of running at another rate`);
     }
 
     // a 400 on create names the usual causes from the deferred-tier page's troubleshooting table
@@ -283,7 +343,11 @@ export function createDeferredRunner(deps) {
 
     async function getInteraction(profile, id, signal) {
         const resp = await fetchUpstream(profile, 'GET', `/interactions/${encodeURIComponent(id)}`, undefined, signal);
-        if (!resp.ok) throw classifyUpstream(resp, await boundedErrorText(resp));
+        if (!resp.ok) {
+            const text = await boundedErrorText(resp);
+            log(`poll of ${id} answered ${resp.status}: ${redactText(text.slice(0, 300))}`);
+            throw classifyUpstream(resp, text);
+        }
         const data = await readJsonBody(resp, signal);
         if (!data || typeof data !== 'object') throw new LlmError('upstream', 'Google answered the poll with no interaction', { retryable: true });
         return data;
@@ -293,8 +357,9 @@ export function createDeferredRunner(deps) {
         try {
             const signal = AbortSignal.timeout(CANCEL_TIMEOUT_MS);
             const resp = await fetchUpstream(profile, 'POST', `/interactions/${encodeURIComponent(id)}/cancel`, '', signal);
-            // 409: already final, nothing to stop
-            if (!resp.ok && resp.status !== 409) log(`cancel of ${id} answered ${resp.status}: ${(await boundedErrorText(resp)).slice(0, 200)}`);
+            // 409: already final, nothing to stop (and if it completed, it was billed)
+            if (resp.status === 409) log(`cancel of ${id}: it had already finished (409), so nothing was stopped`);
+            else if (!resp.ok) log(`cancel of ${id} answered ${resp.status}: ${redactText((await boundedErrorText(resp)).slice(0, 300))}`);
             else log(`cancelled ${id}`);
         } catch (err) {
             log(`cancel of ${id} failed: ${err?.message || err}`);
@@ -489,6 +554,7 @@ export function createDeferredRunner(deps) {
                     throw err;
                 }
                 const status = String(it.status || '');
+                if (status !== job.status) log(`${job.id}: ${job.status} -> ${status}`);
                 job.status = status;
                 if (PENDING.has(status)) {
                     if (live && opts.notes && status !== noted) {
@@ -517,6 +583,10 @@ export function createDeferredRunner(deps) {
                 yield* settle(it, state, clean, job);
                 return;
             }
+        } catch (err) {
+            // Sigma does not log a failed generation (server/index.js error handler), so it is said here
+            if (err?.name !== 'AbortError') log(`${job.id || 'request'} failed: ${redactText(err?.message || err)}`);
+            throw err;
         } finally {
             job.attached--;
             // a stop or a dropped page: under 'cancel' the turn is stopped at Google, unless another
@@ -565,6 +635,26 @@ export function createDeferredRunner(deps) {
                 finishReason: done?.finishReason ?? null,
                 ...(done?.usage ? { usage: done.usage } : {}),
             };
+        },
+        /**
+         * One interaction as Google answers it (a GET, which bills nothing), for diagnosis: the HTTP
+         * status and the body with every steps/text content dropped. headers lets a caller try another
+         * Api-Revision; credentials never appear in what it returns.
+         */
+        async inspect(profile, id, { headers = null } = {}) {
+            const { url, headers: h } = await endpoint(profile, `/interactions/${encodeURIComponent(id)}`);
+            const merged = { ...h, ...(headers || {}) };
+            for (const [k, v] of Object.entries(merged)) if (v === null) delete merged[k];
+            let resp;
+            try {
+                resp = await fetch(url, { method: 'GET', headers: merged, signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS) });
+            } catch (err) {
+                return { httpStatus: null, error: String(err?.message || err) };
+            }
+            const text = await resp.text().catch(() => '');
+            let body = null;
+            try { body = JSON.parse(text); } catch { body = text.slice(0, 2000); }
+            return { httpStatus: resp.status, revisionSent: merged['api-revision'] ?? null, body: redactInteraction(body) };
         },
         /** A request Sigma will not wait for (Test): reads the interaction list, which bills nothing. */
         async probe(profile, signal) {
