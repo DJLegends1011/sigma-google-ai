@@ -165,3 +165,22 @@ So the requests were Deferred all along, and the tier check rejected a valid ans
 
 **Diagnostic logging added** (Σ console, prefix `[google-ai] deferred:`): every create answer (HTTP status, and id / status / tier as named / model / field names, no text) or error body (status + 500 chars); the stored record when the tier was left out; poll errors with status and body; every state change (`queued -> in_progress -> completed`); every failure with its message (since Σ logs none); and cancels told apart (`cancelled`, `already finished (409)`, other status). Credentials are scrubbed from every line (`redactText`: `ya29.`, `AIza…`, `AQ.…`, `key=`, `Bearer`, PEM blocks), and prompt or reply text is never logged. Tested: `diagnostic log: …`, `a cancel answered 409 …`.
 
+## 10. Live runs through Σ's chat route (2026-12-07, approved, one request each, no retry)
+
+| | gemini-3.5-flash-lite | gemini-4-argon |
+|---|---|---|
+| Thinking | minimal | medium |
+| Output cap sent | 32 | 256 (the script capped `--max-tokens` at 256; fixed to 8192) |
+| Tier (Google's stored record) | `deferred` | `deferred` |
+| Create answer fields | `id, model, object, status` (no tier) | same |
+| Status seen | `in_progress` at once, then `completed` | same |
+| Total latency | 2.84 s | 398.8 s (6 min 39 s) |
+| First text | 2.2 s | 398.2 s |
+| Tokens (in / out / thinking / cached) | 543 / 2 / 0 / 0 | 584 / 5 / not reported / 0 |
+| Reply in chat | "Okay." | "ok" |
+
+Findings:
+- **Google skips `queued`** for these requests: the create answers `in_progress`, and any wait for capacity happens inside `in_progress` (Argon's 6.6 minutes with a 5-token reply and no thought tokens reported). A queue/generation split cannot be read from Google's statuses; only first-text time and total are meaningful.
+- **No thought summaries**, although `thinking_summaries: "auto"` is sent: the `thought` step carries only a `signature`, for both models, and Argon reports no `total_thought_tokens`. The Thinking fold shows only the extension's status lines.
+- **The SSE stream stayed silent** during Argon's wait (9 heartbeats kept Σ's connection alive); the text arrived at the end.
+

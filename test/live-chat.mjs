@@ -12,7 +12,7 @@ const args = process.argv.slice(2);
 const opt = (n, f = null) => { const i = args.indexOf(`--${n}`); return i === -1 ? f : args[i + 1]; };
 const BASE = opt('base', 'http://127.0.0.1:7788');
 const WANT = opt('profile');
-const MAX_TOKENS = Math.max(1, Math.min(256, Number(opt('max-tokens', '32')) || 32));
+const MAX_TOKENS = Math.max(1, Math.min(8192, Number(opt('max-tokens', '32')) || 32));
 const WAIT_MS = Math.max(1, Number(opt('wait-minutes', '30')) || 30) * 60000;
 const EFFORT = opt('effort', 'minimal');
 const MODEL = opt('model', 'gemini-3.5-flash-lite');

@@ -18,7 +18,7 @@ const flag = (name) => args.includes(`--${name}`);
 const BASE = opt('base', 'http://127.0.0.1:7788');
 const WANT = opt('profile');
 const MODEL = opt('model', 'gemini-3.5-flash-lite');
-const MAX_TOKENS = Math.max(1, Math.min(256, Number(opt('max-tokens', '32')) || 32));
+const MAX_TOKENS = Math.max(1, Math.min(8192, Number(opt('max-tokens', '32')) || 32));
 const WAIT_MS = Math.max(1, Number(opt('wait-minutes', '30')) || 30) * 60000;
 const PROMPT = 'Reply with exactly one word: ok';
 
