@@ -20,7 +20,7 @@ export default {
             el.innerHTML = `
                 <div class="settings-row">
                     <label for="gai-safety">Safety filters</label>
-                    <select id="gai-safety" class="glass-input" data-gai-set="safety">
+                    <select id="gai-safety" class="cl-select-fluid" data-gai-set="safety">
                         <option value="off"${safety === 'off' ? ' selected' : ''}>Off (threshold OFF)</option>
                         <option value="none"${safety === 'none' ? ' selected' : ''}>Block none (threshold BLOCK_NONE)</option>
                         <option value="default"${safety === 'default' ? ' selected' : ''}>Google's defaults (send no safety settings)</option>
@@ -29,7 +29,7 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label for="gai-braille">Braille JB whitespace (<code>U+2800</code> → space)</label>
-                    <select id="gai-braille" class="glass-input" data-gai-set="brailleSpaces">
+                    <select id="gai-braille" class="cl-select-fluid" data-gai-set="brailleSpaces">
                         <option value="argon"${braille === 'argon' ? ' selected' : ''}>Argon &amp; Gemini 3+ models only</option>
                         <option value="all"${braille === 'all' ? ' selected' : ''}>All Gemini models</option>
                         <option value="off"${braille === 'off' ? ' selected' : ''}>Off (keep raw U+2800)</option>
@@ -59,7 +59,7 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label for="gai-on-stop">When you press Stop or close the tab</label>
-                    <select id="gai-on-stop" class="glass-input" data-gai-set="deferredOnStop">
+                    <select id="gai-on-stop" class="cl-select-fluid" data-gai-set="deferredOnStop">
                         ${opt('cancel', onStop, 'Cancel the request at Google')}
                         ${opt('keep', onStop, 'Keep it running, and pick it up when the same request is sent again')}
                     </select>
@@ -67,7 +67,7 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label for="gai-notes">Queue status in the Thinking fold</label>
-                    <select id="gai-notes" class="glass-input" data-gai-set="deferredNotes">
+                    <select id="gai-notes" class="cl-select-fluid" data-gai-set="deferredNotes">
                         ${opt('on', notes, 'Show it')}
                         ${opt('off', notes, 'Hide it')}
                     </select>
@@ -75,7 +75,7 @@ export default {
                 </div>
                 <div class="settings-row">
                     <label for="gai-live">Stream the reply once it starts</label>
-                    <select id="gai-live" class="glass-input" data-gai-set="deferredStream">
+                    <select id="gai-live" class="cl-select-fluid" data-gai-set="deferredStream">
                         ${opt('on', live, 'Yes')}
                         ${opt('off', live, 'No, show it when it is done')}
                     </select>
